@@ -1,0 +1,10 @@
+# Fingerprints kept out of the scheduled full-history scan (scan-history).
+# PR scans never see these: they run on the PR's own commits (base..head)
+# only. One fingerprint per line (commit:file:rule:line), copied from the
+# gitleaks report, each with the reason it is not a secret.
+#
+# Empty by design as of the initial import (2026-11-26): gitleaks v8.30.1
+# reports no findings over the tree — the docs/specs HMAC conformance
+# vector uses the reserved sync.example.com host, which is not a finding.
+# Add entries only after reading the line by hand at the introducing
+# commit, and only for values that cannot be used.

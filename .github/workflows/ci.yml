@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+# A new push to the same ref supersedes the run before it: cancel the old
+# one instead of burning a full duplicate matrix of Actions minutes.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: cargo test --workspace
+    runs-on: ubuntu-latest
+    # Belt and braces: test fixtures wrap vault keys at a negligible test-only
+    # Argon2 cost (the `cheap-test-kdf` dev-feature), so the suite itself now
+    # finishes in minutes — but a cold cache still adds a full workspace
+    # compile on a 4-core runner (~15-25 min), and runner contention can
+    # stretch either phase. 75 min bounds a genuinely blocked test (fails
+    # loudly) without ever cutting off a healthy cold-cache run (observed:
+    # ~45 min end to end).
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Dedicated cache slot for the test job: its target dir carries
+          # full codegen artifacts (several GB) that the check-only clippy
+          # and audit jobs churn out of the shared default slot, turning
+          # every run into a cold ~15-minute recompile.
+          key: test
+      - run: cargo test --workspace
+      # Negative guard for the test-only cheap KDF feature (cheap-test-kdf):
+      # the release crates must BUILD without it, and the production feature
+      # graph must NOT contain it. A future dependency-graph change that
+      # flips the feature on must fail here, loudly, not just compile.
+      - name: Build release crates and assert the test-only KDF feature is absent
+        run: |
+          cargo build --release -p rvault-cli -p rvault-ffi
+          cargo tree -p rvault-cli -p rvault-ffi -e normal -f "{p} {f}" > /tmp/prod-graph.txt
+          if grep 'rvault-core ' /tmp/prod-graph.txt | grep -q 'cheap-test-kdf'; then
+            echo 'cheap-test-kdf leaked into the production dependency graph:'
+            grep 'rvault-core ' /tmp/prod-graph.txt
+            exit 1
+          fi
+          echo 'production graph clean: cheap-test-kdf absent'
+

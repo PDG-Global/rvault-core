@@ -1,0 +1,16 @@
+# cargo-audit configuration. Every ignore entry carries its reason; an entry
+# without a reason does not belong here (Thomas's rule, 2026-11-21).
+[advisories]
+ignore = [
+    # RUSTSEC-2026-0524 (quinn-proto): not reachable — quinn-proto enters the
+    # lockfile only through reqwest's optional HTTP/3 feature, which rvault
+    # does not enable (`cargo tree -i quinn-proto` prints nothing). Revisit if
+    # HTTP/3 is ever enabled on reqwest.
+    "RUSTSEC-2026-0524",
+    # RUSTSEC-2026-0523 (quinn) and RUSTSEC-2026-0538 (quinn-udp): same
+    # unreachable family as 0524 — lockfile-only entries from reqwest's
+    # disabled http3 feature; `cargo tree -i quinn[ -udp]` (incl. --target
+    # all) prints nothing. Revisit if HTTP/3 is ever enabled.
+    "RUSTSEC-2026-0523",
+    "RUSTSEC-2026-0538",
+]

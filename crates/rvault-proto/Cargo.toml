@@ -1,0 +1,17 @@
+[package]
+name = "rvault-proto"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Wire types and canonical signing-byte builders for the rvault blind sync protocol"
+
+[dependencies]
+serde.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+ed25519-dalek.workspace = true

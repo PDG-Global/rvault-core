@@ -1,0 +1,24 @@
+name: Audit
+
+# cargo audit stays (it's a security check), but cheap: weekly, plus any PR
+# that changes the dependency lockfile. ~3 minutes a week.
+on:
+  schedule:
+    - cron: '0 2 * * 1'
+  pull_request:
+    paths:
+      - 'Cargo.lock'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit

@@ -1,0 +1,69 @@
+[package]
+name = "rvault-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Core vault model, item crypto and local storage for rvault"
+
+[dependencies]
+ratchet-crypto.workspace = true
+rvault-proto.workspace = true
+argon2.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
+rand.workspace = true
+totp-rs.workspace = true
+reqwest.workspace = true
+hex.workspace = true
+data-encoding.workspace = true
+# Constant-time comparison for `Vault::verify_password` (KWK vs derived KWK).
+# Already a workspace dependency (used by `ratchet-crypto`), so this adds no
+# new crate to the dependency graph.
+subtle.workspace = true
+# `bincode`: the delta channel's canonical `Record` plaintext encoding, and
+# `tracing`: redacted, count-only logging on the best-effort delta path. Both
+# are already workspace dependencies (used by `ratchet-crypto`), so neither
+# introduces a new crate into the dependency graph.
+bincode.workspace = true
+tracing.workspace = true
+# `sha2`: the SHA-256 commitment binding a rotated vault key's bytes into the
+# key-rotation envelope signature (see `crate::sync`). Already in the graph via
+# `ratchet-crypto`'s HKDF, so this adds no new crate/version.
+sha2.workspace = true
+# `hmac`: the control blob's HMAC-SHA256 (finding R5, spec §4.2). Already a
+# workspace dependency (used by `ratchet-crypto`), so this adds no new crate
+# to the dependency graph.
+hmac.workspace = true
+# Only `rt` (a lightweight current-thread executor) is needed in production:
+# `Vault::sync` builds a short-lived runtime purely to drive the async
+# `reqwest` calls behind its synchronous public API.
+tokio = { workspace = true, features = ["rt"] }
+
+[features]
+# TEST-ONLY. Allows workspace test fixtures to wrap vault keys and pairing
+# join-state at a negligible Argon2 cost so the suite doesn't pay production
+# KDF cost (64 MiB, t>=3) on every vault it creates. When enabled, the
+# frozen-floor/ceiling range check in `derive_luk` exempts EXACTLY
+# `TEST_FIXTURE_COST` (and nothing else) in addition to the production range.
+# Enabled ONLY in the dev-dependencies of the test crates (rvault-ffi,
+# rvault-cli, rvault-import) and via cfg(test) in rvault-core's own tests.
+# No production target, release build, or FFI artifact enables this feature —
+# shipped binaries therefore always enforce the production floor/ceiling.
+cheap-test-kdf = []
+
+[dev-dependencies]
+tempfile = "3"
+# In-process sync server for Vault::sync integration tests. rvault-core
+# depends on rvault-server only as a *dev*-dependency (test-only): the
+# zero-knowledge invariant requires the reverse (rvault-server must never
+# depend on rvault-core) to hold for production builds, which it does.
+rvault-server = { path = "../rvault-server" }
+axum.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros"] }

@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# rvault-server configuration. All fields optional; shown values are the
+# built-in defaults unless noted. CLI flags (--bind, --db-path) override any
+# field set here. Run with: rvault-server --config /etc/rvault-server/server.toml
+
+# HTTP listener address. Use 0.0.0.0:443 with tls.mode = "static" or "acme",
+# or bind loopback (the default) behind a reverse proxy that terminates TLS.
+bind = "127.0.0.1:8787"
+
+# SQLite database file (created if absent). Holds only opaque ciphertext,
+# device pubkeys, signatures, and versions — never plaintext or vault keys.
+db_path = "/var/lib/rvault-server/rvault-server.db"
+
+[tls]
+# "plain" | "static" | "acme".
+#   plain  : no TLS here (correct behind a TLS-terminating reverse proxy, or
+#            on a trusted LAN/loopback). Serving plain HTTP on a non-loopback
+#            address is logged as a loud warning at startup: bucket
+#            capabilities are bearer credentials carried in the URL, and on
+#            plain HTTP they travel in cleartext.
+#   static : terminate TLS with your own PEM cert + key.
+#   acme   : automatic Let's Encrypt via TLS-ALPN-01 (requires port 443).
+mode = "plain"
+
+# mode = "static" requires both:
+# cert_file = "/etc/rvault-server/cert.pem"
+# key_file  = "/etc/rvault-server/key.pem"
+
+# mode = "acme" requires at least one domain. First run: set staging = true
+# to avoid Let's Encrypt's 5-failures/hour lockout while you test DNS/ports.
+# The ACME path has not been exercised against the real Let's Encrypt or
+# Pebble servers in this project's test suite — validate it yourself with
+# staging (or a local Pebble instance) before trusting it in production.
+# domains  = ["vault.example.com"]
+# contacts = ["mailto:ops@example.com"]
+# cache_dir = "/var/lib/rvault-server/acme-cache"   # MUST persist across restarts
+# staging  = false
+
+[rate_limit]
+enabled = true
+per_ip_per_minute = 120
+per_ip_burst = 60
+# Unauthenticated bucket creation is abuse-sensitive → its own strict quota.
+bucket_create_per_hour = 10
+bucket_create_burst = 5
+# Only enable if behind a reverse proxy you control. X-Forwarded-For is
+# client-spoofable; trusting it without a proxy lets attackers evade limits
+# by forging a fresh key per request.
+trust_forwarded_for = false
+# Note: none of the rate_limit values above have an upper cap enforced by
+# the loader (only "> 0 when enabled" is checked). Setting one to an
+# extremely large number effectively disables that particular limit —
+# that's a valid operator choice, but be deliberate about it.
+
+[pairing]
+# Seconds a pairing deposit stays fetchable before the background sweep
+# deletes it. Matches the client-side pairing TTL (10 min). Must be in
+# 1..=31536000 (1 year) — the loader rejects 0 and anything larger.
+ttl_secs = 600
+# Max simultaneously-pending deposits per bucket (disk-abuse bound). Must be
+# > 0 — the loader rejects 0 (it would silently fail every new deposit).
+max_pending_per_bucket = 32
+
+[limits]
+# Bounds per-bucket disk growth from an authorized device (including an
+# attacker who created their own bucket via the rate-limited create path)
+# flooding PUT /v1/bucket/{cap}/records/{item_id}. A write that would push
+# a bucket over either cap below is rejected with 507 Insufficient Storage.
+# Both must be > 0 — the loader rejects 0 (it would silently fail every
+# write).
+max_records_per_bucket = 100000
+max_bucket_ct_bytes = 268435456 # 256 MiB
+
+[queue]
+# The blind, ratchet-encrypted delta relay queue: opaque per-recipient
+# deltas, deleted only by TTL expiry (never on read) so a device that's
+# offline for a while can still catch up. Seconds a queued delta stays
+# fetchable before the background sweep deletes it. Must be in
+# 1..=2592000 (30 days) — the loader rejects 0 and anything larger.
+queue_ttl_secs = 604800
+# Max simultaneously-queued (non-expired) deltas per recipient device
+# (disk-abuse bound). Must be > 0 — the loader rejects 0 (it would
+# silently fail every new deposit).
+max_queue_per_recipient = 256

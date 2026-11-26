@@ -1,0 +1,43 @@
+[package]
+name = "rvault-ffi"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+authors = ["PDG Global Limited"]
+rust-version = "1.89.0"
+description = "C ABI + Android JNI over rvault-core for native apps"
+
+[lib]
+crate-type = ["staticlib", "cdylib", "lib"]
+
+[dependencies]
+# The ceremony/state FFI calls wrap rvault-core's async flow APIs in a
+# small current-thread runtime, mirroring Vault::sync / flush.
+tokio = { version = "1.35", features = ["rt"] }
+rvault-core = { path = "../rvault-core" }
+rvault-import = { path = "../rvault-import" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = { version = "1", features = ["alloc"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+jni-sys = "0.3"
+
+[dev-dependencies]
+# Test fixtures in rvault-ffi's unit tests create vaults via ffi_core ->
+# Vault::create; the cheap-test-kdf feature (dev-only) keeps them off the
+# production KDF cost. The shipped FFI never enables it (production
+# dependencies are unchanged).
+rvault-core = { path = "../rvault-core", features = ["cheap-test-kdf"] }
+tempfile = "3"
+# In-process sync server for the `rvault_sync` round-trip test, mirroring
+# rvault-core's own test harness. Dev-dependency only: rvault-server never
+# appears in a production `rvault-ffi` build, and (per the zero-knowledge
+# invariant) never depends back on rvault-ffi or rvault-core.
+rvault-server = { path = "../rvault-server" }
+axum = "0.7"
+tokio = { version = "1.35", features = ["rt-multi-thread", "net", "macros"] }
+
+[build-dependencies]
+cbindgen = "0.27"

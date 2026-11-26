@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: RvaultIOS
+options:
+  bundleIdPrefix: net.rvault.app
+  deploymentTarget: { iOS: "18.0" }
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_TEAM: "" # set your own Apple team ID before building for a device
+    CODE_SIGN_STYLE: Automatic
+    CODE_SIGN_ALLOW_ENTITLEMENTS_MODIFICATION: YES
+    REGISTER_APP_GROUPS: YES
+    TARGETED_DEVICE_FAMILY: "1,2"   # iPhone + iPad
+    # RvaultFFI.xcframework's ios-arm64-simulator slice is arm64-only (built
+    # via `aarch64-apple-ios-sim`; Intel Macs/simulators are EOL for Xcode's
+    # iOS 18 SDK cycle) — exclude x86_64 so simulator builds don't try to
+    # link a slice that was never built.
+    "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+packages:
+  RvaultKit:
+    path: ../RvaultKit
+targets:
+  RvaultApp:
+    type: application
+    platform: iOS
+    sources: [RvaultApp/Sources]
+    resources: [RvaultApp/Resources]
+    dependencies:
+      - package: RvaultKit
+      - target: RvaultAutoFill
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: net.rvault.app.ios
+        INFOPLIST_FILE: RvaultApp/Resources/Info.plist
+        CODE_SIGN_ENTITLEMENTS: RvaultApp/Resources/RvaultApp.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+  RvaultAutoFill:
+    type: app-extension
+    platform: iOS
+    sources: [RvaultAutoFill/Sources]
+    resources: [RvaultAutoFill/Resources]
+    dependencies:
+      - package: RvaultKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: net.rvault.app.ios.autofill
+        INFOPLIST_FILE: RvaultAutoFill/Resources/Info.plist
+        CODE_SIGN_ENTITLEMENTS: RvaultAutoFill/Resources/RvaultAutoFill.entitlements

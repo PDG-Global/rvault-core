@@ -1,0 +1,50 @@
+[package]
+name = "rvault-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "rvault command-line client"
+
+[[bin]]
+name = "rvault"
+path = "src/main.rs"
+
+[dependencies]
+rvault-core = { path = "../rvault-core" }
+rvault-import = { path = "../rvault-import" }
+clap.workspace = true
+rpassword.workspace = true
+zeroize.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+# Test-only convenience: lets CLI integration tests that build vaults
+# in-process (via rvault-core) use the cheap fixture KDF. The shipped
+# `rvault` BINARY never enables this feature — the workspace uses resolver
+# v2, so dev-dependency features do not leak into the bin target, and the
+# binary-driven fixtures (`rvault init` etc.) keep full production-cost
+# enforcement end to end.
+rvault-core = { path = "../rvault-core", features = ["cheap-test-kdf"] }
+tempfile = "3"
+# save_kdbx4 (write support) is only needed to build the in-test KDBX fixture; it is
+# NOT enabled for the production dependency above, so the shipped binary does not
+# carry KDBX-writing code.
+keepass = { workspace = true, features = ["save_kdbx4"] }
+# Used by the export integration tests to re-parse the produced KDBX file and
+# assert the round trip (integration tests see dev-dependencies, not the
+# binary's regular ones).
+rvault-import = { path = "../rvault-import" }
+# The export passphrase prompt reads /dev/tty (rpassword), so the export
+# integration tests drive the CLI on a pseudo-terminal — already in the
+# dependency graph (transitive), only named here.
+libc = "0.2"
+rusqlite.workspace = true
+# In-process sync server for the `rvault sync` CLI integration tests.
+# rvault-cli depends on rvault-server only as a *dev*-dependency
+# (test-only); the production binary never links it.
+rvault-server = { path = "../rvault-server" }
+axum.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros"] }

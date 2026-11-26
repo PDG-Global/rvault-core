@@ -1,0 +1,34 @@
+[package]
+name = "rvault-import"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Importers and exporters (KeePass KDBX) for rvault"
+
+[dependencies]
+rvault-core = { path = "../rvault-core" }
+# `save_kdbx4` (write support) is enabled on the PRODUCTION dependency: the
+# shipped library now carries a KDBX writer, so ONE crate owns both directions
+# of the KDBX mapping (field/notes grammar defined and round-trip tested in a
+# single place — spec §2.7 Q4) rather than two crates drifting apart.
+keepass = { workspace = true, features = ["save_kdbx4"] }
+# `rust-argon2`, renamed: its library name is `argon2`, which would collide
+# with the workspace `argon2 = "0.5"` crate. Already in the dependency graph
+# via `keepass` (which pins rust-argon2 3.0), so this adds no new external
+# crate — it only names the same crate for the `KdfConfig::Argon2id` version
+# field. (Workspace `argon2` 0.5 is the PHC-format crate rvault-core uses.)
+argon2-kdf = { package = "rust-argon2", version = "3" }
+zeroize.workspace = true
+thiserror.workspace = true
+rand.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+# Test fixtures create vaults via rvault-core; the cheap-test-kdf feature
+# (dev-only) keeps them off the production KDF cost. The shipped library
+# never enables it (production dependencies are unchanged).
+rvault-core = { path = "../rvault-core", features = ["cheap-test-kdf"] }
+tempfile = "3"

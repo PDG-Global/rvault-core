@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Build outputs of build-apple.sh / build-android.sh / smoke/build-and-run.sh:
+# large, platform-specific, fully reproducible from source. Only the scripts,
+# smoke.c, and README.md are committed.
+/RvaultFFI.xcframework/
+/build/
+/jniLibs/
+/smoke/smoke_bin
+/smoke/*.o
