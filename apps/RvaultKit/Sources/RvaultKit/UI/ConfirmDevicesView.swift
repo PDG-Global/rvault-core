@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 import SwiftUI
 
 /// "Confirm Your Devices" (R1+R2 genesis ceremony, §5.8). Shown once, when a

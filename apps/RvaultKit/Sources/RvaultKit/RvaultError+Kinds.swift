@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 import Foundation
 
 /// Stable FFI codes the apps branch on (mirrors `rvault_ffi.h`; the C macros

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 import Foundation
 
 /// Turns what a person scans or pastes when adding a two-factor code into

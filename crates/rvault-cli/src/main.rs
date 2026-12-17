@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 use clap::{Parser, Subcommand};
 use rvault_core::{
     generate_password, Login, PairingJoin, SealedPairingInviteState, SealedPairingJoinState, Vault,

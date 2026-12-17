@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: AGPL-3.0-or-later
 #
 # rvault-server configuration. All fields optional; shown values are the
 # built-in defaults unless noted. CLI flags (--bind, --db-path) override any

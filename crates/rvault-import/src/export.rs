@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! KDBX **export** — the exact reverse of [`crate::parse_kdbx`]'s mapping
 //! (R9 spec §2). One crate owns both directions of the KDBX grammar so the
 //! two can never drift apart (spec §2.7 Q4).

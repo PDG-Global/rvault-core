@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The C ABI surface. Each `extern "C"` function is a thin, panic-contained
 //! shell: it null-checks its raw arguments, borrows/copies them safely, calls
 //! into `ffi_core`, and maps the result to an FFI code. No panic may cross any

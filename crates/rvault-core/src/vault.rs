@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 use crate::item::{Item, Login, SealedItem};
 use crate::keyring::{
     BiometricKwkWrap, Keyring, MAX_ROTATION_COUNTER, META_KWK_BIOMETRIC_WRAP, META_WRAPPED_KWK,
@@ -2056,7 +2056,7 @@ fn read_wrap_version(store: &Store) -> Result<u32> {
     }
 }
 
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // R9c — password change (KWK rotation) + finding R11 (biometric unlock)
 // tests. See the methods' docs for the design contract being pinned.
 

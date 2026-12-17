@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The EFF short wordlist #1 (1,296 words), used by the R6 word-based SAS
 //! (spec §6.3). Verbatim from
 //! <https://www.eff.org/files/2016/09/08/eff_short_wordlist_1.txt>,

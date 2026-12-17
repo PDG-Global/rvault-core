@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: AGPL-3.0-only
+/* SPDX-License-Identifier: AGPL-3.0-or-later
  *
  * C smoke test for rvault-ffi: links the release staticlib
  * (target/release/librvault_ffi.a) against the committed header

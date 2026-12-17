@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! rvault blind sync server storage.
 //!
 //! This crate is the zero-knowledge boundary of the rvault sync server: it

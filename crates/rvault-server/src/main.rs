@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `rvault-server`: the blind, zero-knowledge sync server binary.
 //!
 //! Serves the `/v1/bucket*` HTTP API (see [`rvault_server::app`]). TLS is

@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: AGPL-3.0-or-later
 #
 # Build rvault-ffi as Android jniLibs: a librvault_ffi.so per ABI
 # (arm64-v8a, armeabi-v7a, x86_64, x86), suitable for dropping directly into

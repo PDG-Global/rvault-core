@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Boundary plumbing shared by every `extern "C"` function: panic containment,
 //! borrowing/returning C strings, and copying the master password into a
 //! zeroizing buffer.

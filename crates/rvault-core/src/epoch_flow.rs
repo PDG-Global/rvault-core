@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! R1+R2 device-set epochs — signing and flows (spec §5.5–§5.9;
 //! implementation step E3, on top of E2's validation).
 //!

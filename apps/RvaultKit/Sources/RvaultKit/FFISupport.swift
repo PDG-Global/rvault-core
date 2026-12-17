@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 import CRvaultFFI
 
 /// Runs `call` with an out-pointer; on OK, copies the C string to Swift and

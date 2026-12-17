@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: AGPL-3.0-or-later
 #
 # Build rvault-ffi for the host, compile smoke.c against the resulting
 # static lib + the committed C header, and run it.

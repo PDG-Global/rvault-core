@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The rvault blind sync HTTP API (axum), per spec §4.
 //!
 //! This module is the trust boundary of the whole server: every write is

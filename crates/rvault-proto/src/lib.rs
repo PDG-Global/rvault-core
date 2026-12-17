@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Wire types and canonical signing-byte builders for the rvault blind sync
 //! protocol.
 //!

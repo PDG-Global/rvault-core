@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Shared pty test driver for CLI integration tests. The interactive
 //! password prompts read `/dev/tty` (rpassword), so tests that exercise them
 //! drive the compiled `rvault` binary on a pseudo-terminal: the child gets

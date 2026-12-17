@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 use crate::{Result, VaultKey};
 use ratchet_crypto::cipher::{generate_nonce, Cipher};
 use serde::{Deserialize, Serialize};

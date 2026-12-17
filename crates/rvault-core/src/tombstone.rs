@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Server-independent device revocation via signed tombstone records (E4).
 //!
 //! Today a device is "revoked" only by the server actually dropping its

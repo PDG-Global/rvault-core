@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # Deploying rvault-server
 
 `rvault-server` is a blind, zero-knowledge sync server: it stores only

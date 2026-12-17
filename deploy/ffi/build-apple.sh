@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: AGPL-3.0-or-later
 #
 # Build rvault-ffi as an Apple xcframework: a macOS-universal static lib
 # (aarch64-apple-darwin + x86_64-apple-darwin, lipo'd together), an iOS-device

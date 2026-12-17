@@ -2,7 +2,7 @@
 name = "rvault-ffi"
 version = "0.1.0"
 edition = "2021"
-license = "AGPL-3.0-only"
+license = "AGPL-3.0-or-later"
 authors = ["PDG Global Limited"]
 rust-version = "1.89.0"
 description = "C ABI + Android JNI over rvault-core for native apps"

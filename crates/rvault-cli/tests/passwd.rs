@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! CLI integration tests for `rvault passwd` (spec §3.1/§5): typed new
 //! password with confirmation, the shared core policy (min 12, reject
 //! unchanged), the honest-limit printout, and end-to-end effect (old dead,

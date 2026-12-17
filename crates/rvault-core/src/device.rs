@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Per-device Ed25519 identity, used to sign sync writes.
 //!
 //! The device signing key is generated once per vault (lazily, on first

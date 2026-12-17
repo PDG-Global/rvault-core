@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Vendored from rvpn (PDG Global). Keep in sync manually; do not edit rvpn.
 //! X3DH (Extended Triple Diffie-Hellman) key agreement
 //!

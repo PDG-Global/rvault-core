@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! rvault core: local zero-knowledge vault.
 
 // The test-only cheap KDF feature must never reach a release build: enabled

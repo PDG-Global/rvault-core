@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! rvault-import: decrypt a KeePass `.kdbx` (Passbolt export format) entirely in
 //! memory and map its entries to [`rvault_core::Login`]s, losslessly — and the
 //! reverse direction, [`export`]: build a `.kdbx` (KDBX4) from a vault's logins

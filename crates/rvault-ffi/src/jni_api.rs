@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The Android JNI surface. Every `Java_com_pdgglobal_rvault_core_RvaultCore_*`
 //! function is a thin, panic-contained shell over the SAME [`crate::ffi_core`]
 //! module the C ABI ([`crate::c_api`]) wraps — so the two native frontends can

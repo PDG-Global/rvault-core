@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 import SwiftUI
 
 /// Inline error text under a field. Announced to VoiceOver when it appears

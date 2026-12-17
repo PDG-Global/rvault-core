@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Generate `include/rvault_ffi.h` from the exported C ABI via cbindgen.
 //!
 //! Best-effort: if cbindgen cannot run (e.g. a sandboxed/offline build), we

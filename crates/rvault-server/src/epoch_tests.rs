@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Tests for server-side epoch enforcement (E4). These exercise the
 //! store-level transaction directly — the app-level routes have their
 //! own tests in `app.rs`.
