@@ -39,6 +39,15 @@
 				<string>C617.1</string>
 			</array>
 		</dict>
+		<dict>
+			<!-- The bundled SQLite calls statfs/fstatfs on the vault file system; nothing is sent off the device. -->
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryDiskSpace</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>E174.1</string>
+			</array>
+		</dict>
 	</array>
 </dict>
 </plist>
