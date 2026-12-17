@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 use ratchet_crypto::cipher::{generate_key, generate_nonce, Cipher};
 use ratchet_crypto::IdentityKey;
 
