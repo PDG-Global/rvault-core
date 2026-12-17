@@ -18,7 +18,9 @@ device pairing with SAS verification, sync, key rotation).
   AutoFill support for Safari and other apps.
 - `project.yml` — XcodeGen source of truth; `Rvault.xcodeproj` is generated,
   never committed.
-- `../RvaultFFI.xcframework/` — vendored build of the Rust FFI crate (G),
+- `../RvaultFFI.xcframework/` — built from the Rust FFI crate (G) by
+  `make xcframework` from either app directory (not committed;
+  gitignored),
   refreshed via `make xcframework`.
 
 ## Prerequisites
@@ -26,9 +28,9 @@ device pairing with SAS verification, sync, key rotation).
 - Xcode 26.x (Swift 6 language mode, macOS 15 deployment target).
 - [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`).
 - A Rust toolchain with the Apple targets needed by
-  `deploy/ffi/build-apple.sh` (macOS + iOS device/simulator), if you need to
-  rebuild `RvaultFFI.xcframework` from source rather than use the
-  already-vendored copy.
+  `deploy/ffi/build-apple.sh` (macOS + iOS device/simulator) —
+  `RvaultFFI.xcframework` is not committed, so `make xcframework`
+  always runs at least once.
 
 ## Building and testing
 

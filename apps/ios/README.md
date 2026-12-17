@@ -102,15 +102,16 @@ fill) — the full feature set of sub-project I.
     Keychain-service strings in this target.
 - `project.yml` — XcodeGen source of truth; `RvaultIOS.xcodeproj` is
   generated, never committed.
-- `../RvaultFFI.xcframework/` — vendored build of the Rust FFI crate (G),
-  shared with macOS.
+- `../RvaultFFI.xcframework/` — built from the Rust FFI crate (G) by
+  `make xcframework` from either app directory (not committed;
+  gitignored), shared with macOS.
 
 ## Prerequisites
 
 - Xcode 26.x (Swift 6 language mode, iOS 18 deployment target).
 - [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`).
-- A Rust toolchain with the Apple iOS targets, only if rebuilding
-  `RvaultFFI.xcframework` from source rather than using the vendored copy.
+- A Rust toolchain with the Apple iOS targets, for building
+  `RvaultFFI.xcframework` from source (it is not committed to the repo).
 - **An Apple-Silicon (arm64) Mac.** `RvaultFFI.xcframework`'s
   iOS-Simulator slice is arm64-only (built via `aarch64-apple-ios-sim`;
   Intel simulator hosts are not built). `project.yml` sets
