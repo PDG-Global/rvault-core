@@ -31,7 +31,10 @@ jobs:
           # sets target-cpu or the curve25519_dalek_backend cfg anywhere in
           # the tree, so the audit.toml ignore stays honest. The two files
           # that legitimately name these tokens are excluded.
-          if git grep -nE 'target-cpu|curve25519_dalek_backend' -- ':!.github/workflows/audit.yml' ':!.cargo/audit.toml'; then
+          # Markdown also names these tokens legitimately (THREAT.md documents
+          # the accepted advisory in prose — prose is never build
+          # configuration).
+          if git grep -nE 'target-cpu|curve25519_dalek_backend' -- ':!.github/workflows/audit.yml' ':!.cargo/audit.toml' ':!*.md'; then
             echo "target-cpu or the dalek backend cfg is set somewhere — RUSTSEC-2026-0620 is no longer unreachable" >&2
             exit 1
           fi
