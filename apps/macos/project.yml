@@ -21,8 +21,10 @@ targets:
   RvaultApp:
     type: application
     platform: macOS
-    sources: [RvaultApp/Sources]
-    resources: [RvaultApp/Resources]
+    sources:
+      - RvaultApp/Sources
+      - path: RvaultApp/Resources
+        excludes: [Info.plist, "*.entitlements"]
     dependencies:
       - package: RvaultKit
       - target: RvaultAutoFill
@@ -37,7 +39,8 @@ targets:
     platform: macOS
     sources:
       - path: RvaultAutoFill/Sources
-    resources: [RvaultAutoFill/Resources]
+      - path: RvaultAutoFill/Resources
+        excludes: [Info.plist, "*.entitlements"]
     dependencies:
       - package: RvaultKit
     settings:
