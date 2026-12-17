@@ -15,6 +15,11 @@ This directory contains everything needed to run it in production:
 - `install-systemd.sh` — installer that wires up the user, directories,
   binary, and unit.
 - `Dockerfile` — multi-stage image build.
+- `rookd.rvault.toml` — example rook config for running rook in front of
+  the server (TLS, slow-client limits, rate limiting at the edge; access
+  log redacts the bearer capabilities in bucket/pairbox paths). Pair with
+  `[tls] mode = "plain"` and `[rate_limit] trust_forwarded_for = true` in
+  server.toml — only with rook as the loopback peer.
 
 ## Running the binary directly
 

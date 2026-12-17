@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# rookd configuration for putting rook in front of rvault-server.
+#
+# rvault-server listens on loopback only (plain HTTP, TLS terminated here);
+# rook handles certificates, slow-client limits, and rate limiting. Bucket
+# capabilities are bearer credentials carried in the URL path, so the access
+# log redacts everything after the fixed route prefixes.
+#
+# Pair with rvault-server configured as:
+#   bind = "127.0.0.1:8787"
+#   [tls] mode = "plain"
+#   [rate_limit]
+#   trust_forwarded_for = true   # ONLY because rook is the loopback peer and
+#                                # sets X-Forwarded-For to the verified client
+#                                # IP itself (client-supplied X-Forwarded-* are
+#                                # stripped by rook before proxying).
+#
+# Validate with: rookd --check /path/to/this-file.toml
+# Then verify the issued cert's SANs cover your hosts by hand (openssl);
+# rookd --check does not check that.
+
+[server]
+listen = "0.0.0.0:80"          # plain listener (serves ACME/redirects only)
+https_listen = "0.0.0.0:443"   # required when any site sets tls_cert/tls_key
+max_connections = 4096
+max_connections_per_ip = 256
+requests_per_second = 100
+request_burst = 200
+# Sync uploads are capped at 2 MiB by rvault-server itself; matching that
+# here means oversize requests are refused at the edge.
+max_request_body_bytes = 2097152
+# Carries rvault-server's plain-mode gap: it has no header-read timeout of
+# its own by design (it relies on the proxy).
+header_read_timeout = 10
+request_timeout = 30
+upstream_connect_timeout = 5
+idle_timeout = 60
+# Direct internet attachment: no edge proxy is trusted to speak for clients.
+trusted_proxies = []
+cloudflare_ranges = []
+
+[[sites]]
+hosts = ["sync.example.com"]   # your sync domain
+# Bring your own certificate (or configure ACME):
+tls_cert = "/usr/local/etc/rvault/sync.example.com.pem"
+tls_key = "/usr/local/etc/rvault/sync.example.com.key"
+
+[[sites.routes]]
+prefix = "/"
+upstreams = ["http://127.0.0.1:8787"]
+websocket = false              # sync and pairing are plain request/response
+allow_remote_http = false
+
+[access_log]
+enabled = true
+path = "/var/log/rookd-access.log"
+rotate_bytes = 104857600
+keep = 5
+retain_days = 30
+# Bearer capabilities sit right after these prefixes; without redaction the
+# log would become a store of bucket keys. Query strings are never logged by
+# rook, and matrix parameters are stripped regardless.
+redact_prefixes = ["/v1/bucket", "/v1/pairbox"]
