@@ -31,7 +31,7 @@
 			</array>
 		</dict>
 		<dict>
-			<!-- SQLite reads the size and timestamps of the vault database inside the app's own container. -->
+			<!-- SQLite reads the size and timestamps of the vault database in the app group container. -->
 			<key>NSPrivacyAccessedAPIType</key>
 			<string>NSPrivacyAccessedAPICategoryFileTimestamp</string>
 			<key>NSPrivacyAccessedAPITypeReasons</key>
