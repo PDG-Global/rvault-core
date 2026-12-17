@@ -125,7 +125,17 @@ compromised device** keeps the same power it has today until it is
 revoked; **whole-file restore rollback on CLI-only vaults** (no secure
 enclave — MAC + version floor only; the platform apps' enclave rollback
 counter protects them); and rotation's **forward-only** limit (see "Key
-rotation").
+rotation"). One dependency advisory is **accepted, not fixed**:
+RUSTSEC-2026-0620 in curve25519-dalek (an arithmetic bug in its
+AVX-512 backend: scalar multiplication by an attacker-chosen point can
+give wrong results — for ed25519, at worst a valid signature is
+rejected). The backend is only compiled on nightly toolchains and is
+picked at runtime on CPUs with avx512ifma/avx512vl; every build is
+stable (CI-enforced), and a workflow guard fails if build configuration
+sets `target-cpu` or the backend cfg. The ignore is recorded
+with this reason in `.cargo/audit.toml`; the upgrade that removes
+the need for it is tracked in
+[rvault-core#3](https://github.com/PDG-Global/rvault-core/issues/3).
 
 *Numbering note: the epoch work items (E1–E4) are a new series. The
 older "E4" label elsewhere in this document meant the tombstone
