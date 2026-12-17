@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import SwiftUI
 
-/// The "Vault Changed Outside rvault" screen (R5 Tampered state), laid
-/// out to Apple HIG. Shown when a vault opens Tampered, or when an
+/// The "Vault Changed Outside rvault" screen (R5 Tampered state; the maintainer,
+/// 26 Nov: Apple HIG). Shown when a vault opens Tampered, or when an
 /// operation is refused with `RVAULT_ERR_CONTROL_TAMPERED`. Explains, then
 /// leads to Export. Built from standard SwiftUI pieces (an inset grouped
 /// list, a prominent button) so it follows system type, Dark Mode and
@@ -115,12 +115,23 @@ public struct TamperedFlowView: View {
 
     public var body: some View {
         if exporting {
-            ExportView(vault: vault, vaultPath: vaultPath, onVaultChanged: onVaultChanged, onClose: { exporting = false })
+            exportView
                 .onAppear { pauseAutoLock() }
                 .onDisappear { resumeAutoLock() }
         } else {
             TamperedVaultView(onExport: { exporting = true }, onContinue: onContinue)
         }
+    }
+
+    /// On iOS the export screen carries its own title and Cancel in a
+    /// navigation bar, so it needs a stack here (it has none of its own).
+    @ViewBuilder private var exportView: some View {
+        let view = ExportView(vault: vault, vaultPath: vaultPath, onVaultChanged: onVaultChanged, onClose: { exporting = false })
+        #if os(iOS)
+        NavigationStack { view }
+        #else
+        view
+        #endif
     }
 }
 

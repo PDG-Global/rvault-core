@@ -205,7 +205,7 @@ struct SettingsView: View {
                 syncStatus = "Synced — pushed \(report.pushed), pulled \(report.pulled)."
             } catch {
                 if session.handleVaultChanged(error) { return }
-                syncStatus = "Sync failed (\(error))."
+                syncStatus = (error as? RvaultError)?.isRateLimited == true ? SyncCopy.rateLimited : SyncCopy.failed
             }
         }
     }

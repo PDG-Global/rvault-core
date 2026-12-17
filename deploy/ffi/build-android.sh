@@ -23,7 +23,7 @@
 set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly RVAULT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+readonly RVAULT_DIR="$(cd "${SCRIPT_DIR}/../../rvault" && pwd)"
 readonly CRATE_NAME="rvault-ffi"
 readonly LIB_NAME="librvault_ffi.so"
 readonly OUT_ARG="${1:-${SCRIPT_DIR}/jniLibs}"

@@ -1,0 +1,99 @@
+<!-- title: rvault: a password vault with no account -->
+<section class="hero"><div class="wrap">
+  <div>
+    <div class="label nolead"><svg class="mark" width="20" height="20" viewBox="0 0 64 64"><rect x="2" y="2" width="60" height="60" fill="#9fb08f"/><rect x="18" y="18" width="28" height="28" fill="#1c1f1b"/><rect x="18" y="18" width="28" height="14" fill="#3d4f3d"/></svg>// rvault password vault</div>
+    <h1>No account.<br>Nobody holds<br>your keys.</h1>
+    <p class="lead">rvault is an open-source password vault with no email, no login and no account. Your devices are the identity. Your items are encrypted on the device, and the sync server you run stores only records it can't read.</p>
+    <p class="sub">Made for people who'd rather hold their own keys. Mac, iPhone and the command line today.</p>
+    <div class="cta"><a class="btn" href="download.html">Get rvault</a><a class="btn2" href="how-it-works.html">How it works</a></div>
+    <div class="note"><span style="color:var(--warn);font-weight:700">!</span><span><b>Early software.</b> rvault is not yet recommended as your only password manager. Keep another copy of your passwords for now.</span></div>
+  </div>
+  <div>
+    <div class="code"><div class="cap"><span>terminal</span><span>first run</span></div><pre><span class="p">$</span> rvault init
+<span class="o">Master password: (hidden)
+Initialized vault at ~/.rvault/vault.db</span>
+
+<span class="p">$</span> rvault add login --title GitHub \
+    --username dana --url https://github.com
+<span class="o">8c1f0e2a-5b7d-4e19-a3c6-2f90d41b7e55</span>
+
+<span class="p">$</span> rvault sync --server https://vault.example.net
+<span class="o">Pushed 1, pulled 0 records</span></pre></div>
+    <div class="code"><div class="cap"><span>pair a device</span><span>both screens</span></div><div class="words"><span>harbor</span><span>pencil</span><span>walnut</span><span>ember</span></div></div>
+  </div>
+</div></section>
+
+<div class="facts"><div class="wrap"><span class="label">facts, not promises</span><ul>
+  <li><b>0 accounts</b><span>no email, no login, nothing to reset or breach</span></li>
+  <li><b>4 words</b><span>compared on both screens before a device joins</span></li>
+  <li><b>64 MiB</b><span>Argon2id memory cost to unlock with your password</span></li>
+  <li><b>1 server</b><span>one binary and one SQLite file, run by you</span></li>
+</ul></div></div>
+
+<section class="sec"><div class="wrap">
+  <span class="label">how a secret moves</span>
+  <h2>Sealed on your device. Opened only on yours.</h2>
+  <p class="intro">An item is encrypted with your vault key before it leaves the device, and signed by that device. The server stores and passes on the sealed record. Only your other devices hold the key to open it.</p>
+  <div class="panel">
+    <svg viewBox="0 0 1120 200" font-family="IBM Plex Mono, monospace">
+      <line x1="60" y1="70" x2="1060" y2="70" stroke="#1c1b19" stroke-width="2"/>
+      <g font-size="15" fill="#1c1b19" font-family="Archivo, sans-serif" font-weight="600" text-anchor="middle">
+        <text x="60" y="30">your Mac</text><text x="310" y="30">sealed + signed</text><text x="560" y="30">your server</text><text x="810" y="30">signature checked</text><text x="1060" y="30" fill="#3d4f3d">your iPhone</text></g>
+      <g font-size="13" fill="#5f5b53" text-anchor="middle"><text x="60" y="50">vault key</text><text x="310" y="50">ChaCha20-Poly1305</text><text x="560" y="50">ciphertext only</text><text x="810" y="50">by your iPhone</text><text x="1060" y="50">vault key</text></g>
+      <circle cx="60" cy="70" r="11" fill="#3d4f3d"/><circle cx="310" cy="70" r="10" fill="#faf9f5" stroke="#1c1b19" stroke-width="2"/><circle cx="560" cy="70" r="10" fill="#faf9f5" stroke="#1c1b19" stroke-width="2"/><circle cx="810" cy="70" r="10" fill="#faf9f5" stroke="#1c1b19" stroke-width="2"/><circle cx="1060" cy="70" r="11" fill="#3d4f3d"/>
+      <line x1="560" y1="82" x2="560" y2="130" stroke="#e07a4e" stroke-width="2" stroke-dasharray="3 4"/>
+      <text x="560" y="156" text-anchor="middle" font-size="22" font-weight="600" fill="#c0563f">no key</text>
+      <text x="560" y="180" text-anchor="middle" font-size="13" fill="#5f5b53">can't open what it stores</text>
+    </svg>
+    <ol class="flow-m">
+      <li class="end"><b>your Mac</b><span>vault key</span></li>
+      <li><b>sealed + signed</b><span>ChaCha20-Poly1305</span></li>
+      <li class="srv"><b>your server</b><span>ciphertext only</span><em>no key: can't open what it stores</em></li>
+      <li><b>signature checked</b><span>by your iPhone</span></li>
+      <li class="end"><b>your iPhone</b><span>vault key</span></li>
+    </ol>
+    <p class="cap">The server keeps each sealed record with its id, version and time. It can't read it or forge one.</p>
+  </div>
+</div></section>
+
+<section class="sec dark"><div class="wrap two">
+  <div>
+    <span class="label">threat model</span>
+    <h2>What your server sees, stated plainly.</h2>
+    <p class="intro" style="color:var(--night-text);opacity:.82">Zero-knowledge is a claim about contents, not about metadata. Here is what a server in the middle of your devices can and can't see.</p>
+    <div class="cta"><a class="btn2" href="security.html">Read the threat model</a></div>
+  </div>
+  <div class="sees" style="margin-top:0">
+    <div><h3>It sees</h3><ul><li>How many items you have, their random ids and versions</li><li>When items change and when devices sync</li><li>Your devices' public keys, and how many</li><li>The network address each device connects from</li></ul></div>
+    <div class="no"><h3>It never sees</h3><ul><li>Titles, usernames, passwords, URLs or notes</li><li>Your TOTP secrets</li><li>Your master password</li><li>Your vault key</li></ul></div>
+  </div>
+</div></section>
+
+<section class="sec alt"><div class="wrap">
+  <span class="label">why rvault</span>
+  <h2>Three things rvault does differently.</h2>
+  <ul class="cards">
+    <li><span class="n">01</span><h3>No account at all</h3><p>There's no email and no login. A vault is a key your devices share and an anonymous bucket on your server, so there's no account to phish, reset or breach.</p></li>
+    <li><span class="n">02</span><h3>Pairing you can check</h3><p>A new device joins by QR code, and both screens show the same four words. If anyone sits in the middle, the words won't match and the pairing is cancelled.</p></li>
+    <li><span class="n">03</span><h3>A server you run</h3><p>The sync server is one Rust binary with one config file and an SQLite database. It never needs a key, so a copy of its database holds no readable passwords.</p></li>
+  </ul>
+  <p style="margin-top:36px;color:var(--ink-2)">Coming from KeePass or Passbolt? <a href="docs.html#start">Import your .kdbx file</a> in one command.</p>
+</div></section>
+
+<section class="sec"><div class="wrap">
+  <span class="label">status</span>
+  <h2>Where rvault is today.</h2>
+  <p class="intro">There's no packaged release yet. Here's exactly what's built, what's next, and what isn't started.</p>
+  <div class="track">
+    <div class="done"><i></i><h3>Built</h3><ul><li>Encrypted vault: logins with TOTP</li><li>Mac menu-bar app with AutoFill</li><li>Command line for everything</li><li>iPhone app with Face ID and AutoFill</li><li>Self-hosted sync server</li><li>QR pairing with a four-word check</li><li>KeePass import, encrypted export</li><li>Device removal and key rotation</li></ul></div>
+    <div class="next"><i></i><h3>Next</h3><ul><li>Finish signed device lists</li><li>Signed builds and downloads</li><li>Mac and iPhone in the App Store</li></ul></div>
+    <div class="later"><i></i><h3>Not started</h3><ul><li>Android app</li><li>Browser extensions</li><li>Secure notes and passkeys</li></ul></div>
+  </div>
+</div></section>
+
+<section class="sec" style="padding-top:0"><div class="wrap"><div class="verify">
+  <div><span class="label" style="color:var(--night-muted)">check it yourself</span><h2>Don't take the page's word for it.</h2><p>Every command on this site is real, and every security claim follows the threat model in the source. Build it and read it for yourself.</p><div class="cta" style="margin-top:24px"><a class="btn" href="https://github.com/PDG-Global/rvault-core">View the source</a></div></div>
+  <div class="code"><div class="cap"><span>terminal</span></div><pre><span class="p">$</span> git clone https://github.com/PDG-Global/rvault-core
+<span class="p">$</span> cd rvault-core
+<span class="p">$</span> cargo build --release -p rvault-cli -p rvault-server</pre></div>
+</div></div></section>

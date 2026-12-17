@@ -6,9 +6,17 @@ import RvaultKit
 /// Shown when `VaultSession.state == .locked`: an existing vault on disk
 /// that needs the master password (via Face ID/Touch ID or manually) to
 /// reopen. Mirrors the macOS `UnlockView`'s call patterns exactly (RvaultKit
-/// is shared); only the layout is iOS-native (full-screen VStack instead of
-/// a fixed-size popover) and the biometry label/icon adapt to whichever
-/// kind (`LAContext.biometryType`) the device actually has.
+/// is shared); only the layout is iOS-native and the biometry label/icon
+/// adapt to whichever kind (`LAContext.biometryType`) the device has.
+///
+/// Layout: the app mark and title in the upper third, then a full-width
+/// password field, Unlock, and Unlock with Face ID when it's on. Face ID
+/// is offered automatically once at launch and once each time the app
+/// comes back to the foreground, but not right after the person taps Lock
+/// (that would unlock again while they're looking at the phone). A failed
+/// or cancelled attempt leaves the password field ready and never
+/// re-prompts on its own; the unlock backoff still applies to the
+/// password path.
 struct UnlockView: View {
     var session: VaultSession
 
@@ -19,65 +27,120 @@ struct UnlockView: View {
     @State private var backoff = BackoffTimer()
     @State private var biometryLabel = "Face ID"
     @State private var biometryIcon = "faceid"
+    @State private var wasBackgrounded = false
+    @FocusState private var fieldFocused: Bool
+    @Environment(\.scenePhase) private var scenePhase
+
+    /// The launch prompt happens once per process, not per appearance.
+    @MainActor private static var promptedAtLaunch = false
 
     var body: some View {
-        VStack(spacing: 20) {
-            Spacer()
+        VStack(spacing: 0) {
+            Spacer(minLength: 40)
 
-            Image(systemName: "lock.fill")
-                .font(.system(size: 44))
-                .foregroundStyle(.secondary)
-            Text("rvault is locked")
-                .font(.title2.bold())
+            VStack(spacing: 14) {
+                Image(systemName: "lock.fill")
+                    .font(.system(size: 34, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 76, height: 76)
+                    .background(Color.accentColor.gradient, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .accessibilityHidden(true)
+                Text("rvault is locked")
+                    .font(.title2.bold())
+                Text("Enter your master password to open your vault.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(.bottom, 32)
 
-            if biometryAvailable {
-                Button {
-                    unlockWithBiometrics()
-                } label: {
-                    Label("Unlock with \(biometryLabel)", systemImage: biometryIcon)
-                        .frame(maxWidth: .infinity)
+            VStack(alignment: .leading, spacing: 8) {
+                SecureField("Master password", text: $password)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.go)
+                    .focused($fieldFocused)
+                    .onSubmit { unlockWithPassword() }
+                    .disabled(isUnlocking || backoff.isWaiting)
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 50)
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                Group {
+                    if let waiting = backoff.message {
+                        Text(waiting).foregroundStyle(.red)
+                    } else if let errorMessage {
+                        Text(errorMessage).foregroundStyle(.red)
+                    } else if let notice = session.unlockNotice {
+                        Text(notice).foregroundStyle(.secondary)
+                    }
+                }
+                .font(.footnote)
+                .padding(.horizontal, 4)
+            }
+
+            VStack(spacing: 12) {
+                Button { unlockWithPassword() } label: {
+                    Text("Unlock").frame(maxWidth: .infinity, minHeight: 34)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(isUnlocking)
-
-                Text("or enter your master password")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            SecureField("Master password", text: $password)
-                .textFieldStyle(.roundedBorder)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .onSubmit { unlockWithPassword() }
-                .disabled(isUnlocking || backoff.isWaiting)
-
-            if let notice = session.unlockNotice {
-                Text(notice).font(.caption).foregroundStyle(.secondary)
-            }
-
-            if let waiting = backoff.message {
-                Text(waiting)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .accessibilityLabel(waiting)
-            } else if let errorMessage {
-                Text(errorMessage).font(.caption).foregroundStyle(.red)
-            }
-
-            Button("Unlock") { unlockWithPassword() }
-                .buttonStyle(.bordered)
-                .frame(maxWidth: .infinity)
                 .disabled(isUnlocking || backoff.isWaiting || password.isEmpty)
 
-            Spacer()
+                if biometryAvailable {
+                    Button { unlockWithBiometrics() } label: {
+                        Label("Unlock with \(biometryLabel)", systemImage: biometryIcon)
+                            .frame(maxWidth: .infinity, minHeight: 34)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isUnlocking)
+                }
+            }
+            .controlSize(.large)
+            .padding(.top, 20)
+
+            Spacer(minLength: 40)
+            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 32)
+        .padding(.horizontal, 24)
+        .frame(maxWidth: 460)
         .onAppear {
             checkBiometryAvailability()
             backoff.start()
+            if scenePhase != .active {
+                // Locked on the way to the background: prompt on return.
+                wasBackgrounded = true
+            } else if !Self.promptedAtLaunch {
+                Self.promptedAtLaunch = true
+                autoPrompt()
+            }
+        }
+        .onChange(of: scenePhase) { _, new in
+            // Only a real trip to the background counts. The Face ID sheet
+            // itself makes the app .inactive and then .active again, so
+            // keying on .inactive would re-prompt after every cancel.
+            switch new {
+            case .background:
+                wasBackgrounded = true
+            case .active where wasBackgrounded:
+                wasBackgrounded = false
+                Self.promptedAtLaunch = true
+                checkBiometryAvailability()
+                if !isUnlocking { autoPrompt() }
+            default:
+                break
+            }
         }
         .onDisappear { backoff.stop() }
+    }
+
+    /// One Face ID prompt, only when Face ID is on and usable. Never
+    /// loops: a failure or cancel just leaves the field focused.
+    private func autoPrompt() {
+        if biometryAvailable {
+            unlockWithBiometrics()
+        } else {
+            fieldFocused = true
+        }
     }
 
     private func checkBiometryAvailability() {
@@ -101,6 +164,7 @@ struct UnlockView: View {
                 if try await session.unlockWithBiometrics() == false {
                     checkBiometryAvailability()
                     errorMessage = nil
+                    fieldFocused = true
                 }
             } catch {
                 if session.handleVaultChanged(error) { return }
@@ -109,7 +173,8 @@ struct UnlockView: View {
                 // errors can echo back context that shouldn't be surfaced,
                 // and this is exactly the code path a secret could otherwise
                 // leak through.
-                errorMessage = "Face ID unlock failed."
+                errorMessage = "\(biometryLabel) didn't unlock the vault. Enter your master password."
+                fieldFocused = true
             }
         }
     }
@@ -137,6 +202,7 @@ struct UnlockView: View {
                     errorMessage = "Couldn't unlock the vault."
                 }
                 backoff.start()
+                fieldFocused = true
             }
         }
     }

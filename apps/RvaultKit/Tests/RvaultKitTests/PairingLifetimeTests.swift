@@ -5,11 +5,14 @@ import XCTest
 
 final class PairingLifetimeTests: XCTestCase {
     // join then drop WITHOUT finish → deinit frees exactly once (ASan clean).
-    func testJoinDroppedFreesOnce() throws {
+    func testJoinDroppedFreesOnce() async throws {
         // A must invite to produce a real code1; but join validates code1 shape.
         // Use a syntactically valid code1 from a real invite in the round-trip test;
         // here assert that an invalid code1 returns an error and leaks nothing.
-        XCTAssertThrowsError(try PairJoin.join(code1: "not-a-real-code"))
+        do {
+            _ = try await PairJoin.join(code1: "not-a-real-code")
+            XCTFail("an invalid code1 must throw")
+        } catch {}
     }
 
     private func tempVaultPath() throws -> URL {
@@ -35,10 +38,10 @@ final class PairingLifetimeTests: XCTestCase {
         let a = try await Vault.create(path: tempVaultPath(), masterPassword: pw)
         _ = try await a.sync(serverURL: server.url)
         let invite = try await a.pairInvite()
-        let join = try PairJoin.join(code1: invite.code1)
-        try await invite.approve(code2: join.code2)
+        let join = try await pairUntilDeposited(invite)
 
-        _ = try await join.finish(path: tempVaultPath(), masterPassword: pw) // consumes state
+        let finished = try await join.finish(path: tempVaultPath(), masterPassword: pw)
+        XCTAssertNotNil(finished, "A has deposited, so finish completes") // frees state on success
 
         do {
             _ = try await join.finish(path: tempVaultPath(), masterPassword: pw)
@@ -49,10 +52,10 @@ final class PairingLifetimeTests: XCTestCase {
         await a.close()
     }
 
-    /// Regression (review round 1): `recomputeSAS()` after a consuming
-    /// `finish` must throw the same reuse guard rather than dereferencing
-    /// the freed state pointer.
-    func testRecomputeSASAfterConsumingFinishThrows() async throws {
+    /// Regression (review round 1, kept for R6): `confirmMatch()` after a
+    /// consuming `finish` must throw the reuse guard rather than
+    /// dereferencing the freed state pointer.
+    func testConfirmMatchAfterConsumingFinishThrows() async throws {
         let server = try TestServer()
         defer { server.stop() }
         try await TestServer.waitUntilAcceptingConnections(port: server.port)
@@ -61,16 +64,56 @@ final class PairingLifetimeTests: XCTestCase {
         let a = try await Vault.create(path: tempVaultPath(), masterPassword: pw)
         _ = try await a.sync(serverURL: server.url)
         let invite = try await a.pairInvite()
-        let join = try PairJoin.join(code1: invite.code1)
-        try await invite.approve(code2: join.code2)
-        _ = try await join.finish(path: tempVaultPath(), masterPassword: pw) // consumes state
+        let join = try await pairUntilDeposited(invite)
+        let finished = try await join.finish(path: tempVaultPath(), masterPassword: pw)
+        XCTAssertNotNil(finished, "A has deposited, so finish completes") // frees state on success
 
         do {
-            _ = try await join.recomputeSAS()
-            XCTFail("recomputeSAS after a consuming finish must throw, not dereference freed state")
+            try await join.confirmMatch()
+            XCTFail("confirmMatch after a consuming finish must throw, not dereference freed state")
         } catch RvaultError.decoding {
             // Expected.
         }
+        await a.close()
+    }
+
+    /// R6 borrowing contract: `finish` before A deposits
+    /// returns nil and keeps the state valid; after A approves, the same
+    /// state finishes; a later cancel is a no-op and deinit doesn't free a
+    /// second time. Run under ASan to prove no use-after-free.
+    func testFinishWaitsForDepositThenCompletes() async throws {
+        let server = try TestServer()
+        defer { server.stop() }
+        try await TestServer.waitUntilAcceptingConnections(port: server.port)
+
+        let pw = Array("finish waits pw 1234".utf8)
+        let a = try await Vault.create(path: tempVaultPath(), masterPassword: pw)
+        _ = try await a.sync(serverURL: server.url)
+        let invite = try await a.pairInvite()
+        async let joined = PairJoin.join(code1: invite.code1)
+        var words: PairingWords?
+        for _ in 0..<100 {
+            if let w = try await invite.pollJoin() { words = w; break }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        let join = try await joined
+        XCTAssertEqual(words, join.words)
+        try await join.confirmMatch()
+
+        // A hasn't approved: no deposit yet.
+        let early = try await join.finish(path: tempVaultPath(), masterPassword: pw)
+        XCTAssertNil(early, "finish must wait (nil) until A deposits, keeping the state")
+
+        var deposited = false
+        for _ in 0..<50 {
+            if try await invite.approve() { deposited = true; break }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertTrue(deposited)
+
+        let late = try await join.finish(path: tempVaultPath(), masterPassword: pw)
+        XCTAssertNotNil(late, "the same state finishes once the deposit is there")
+        await join.cancel() // no-op after success
         await a.close()
     }
 }

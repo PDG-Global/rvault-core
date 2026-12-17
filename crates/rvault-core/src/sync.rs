@@ -22,7 +22,7 @@
 //! into the trusted set, because its `authorized_by` can never be shown to
 //! chain back to the pinned founder).
 
-use crate::item::{item_type_from_tag, item_type_tag, SealedItem, SEAL_NONE, SEAL_V3};
+use crate::item::{item_type_from_tag, item_type_tag, SealedItem, SEAL_V3};
 use crate::keyring::MAX_ROTATION_COUNTER;
 use crate::ratchet_session::{delete_session, list_session_peers, load_session, save_session};
 use crate::tombstone;
@@ -33,8 +33,8 @@ use ratchet_crypto::{RatchetMessage, Signature, Verifier, VerifyingKey};
 use reqwest::Url;
 use rvault_proto::{
     authorize_device_bytes, bucket_create_bytes, queue_deposit_bytes, queue_fetch_bytes,
-    record_signing_bytes, revoke_device_bytes, BucketCreate, DeviceEntry, QueueDelta, Record,
-    RevokeDevice,
+    record_signing_bytes, revoke_device_bytes, BucketCreate, DeviceEntry, DeviceEpoch, QueueDelta,
+    Record, RevokeDevice,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -167,6 +167,11 @@ pub const META_SYNC_SERVER_URL: &str = "sync_server_url";
 /// docs for the full picture (including why the cursor still only ever
 /// advances from *verified* records).
 pub const META_SYNC_CURSOR: &str = "sync_cursor";
+/// Whether the server speaks the E4 epochs API: "1" after `GET /epochs`
+/// answered, "0" after it 404'd (old server only, never anything else).
+/// Absent means unknown — try once. The flush and the gap-heal both
+/// consult it so fallback happens once, not per operation.
+pub(crate) const META_EPOCH_ENDPOINT: &str = "rvault.sync.epoch_endpoint";
 
 /// Vault meta key the pinned FOUNDING device's Ed25519 verifying-key bytes
 /// are stored under: the local, server-independent trust anchor every
@@ -287,9 +292,40 @@ enum DeltaOutcome {
 /// A thin HTTP client for the blind rvault sync server's `/v1/bucket*` API
 /// (see `rvault_server::app`). Holds no vault key or plaintext — it only
 /// ever moves already-sealed [`Record`]s and public identifiers.
+/// A pairbox slot as read back from the server (R6): the writer's public
+/// key, the opaque body, and the writer's signature. Verification of the
+/// body against `writer_pub` is the CALLER's job (the ceremony layer —
+/// `crate::pair` — knows each slot's expected signer and content).
+pub struct PairboxSlotView {
+    pub writer_pub: [u8; 32],
+    pub body: Vec<u8>,
+    pub sig: Vec<u8>,
+}
+
 pub struct SyncClient {
     base_url: String,
     http: reqwest::Client,
+}
+
+/// The result of an E4 epoch write ([`SyncClient::put_epoch`]).
+#[derive(Debug)]
+pub enum EpochPutReply {
+    /// The epoch validated and is the new head (idempotent retry maps
+    /// here too).
+    Applied,
+    /// The route is missing — an old server; never anything else.
+    Unsupported,
+    /// A different epoch claims the head's own id; carries the server's
+    /// current head for the rebase flow.
+    Conflict(DeviceEpoch),
+}
+
+/// The wire shape of one row from `GET /epochs` (E4).
+#[derive(serde::Deserialize)]
+struct EpochRowJson {
+    #[allow(dead_code)]
+    epoch_id: u64,
+    blob_hex: String,
 }
 
 impl SyncClient {
@@ -324,6 +360,46 @@ impl SyncClient {
         Ok(url)
     }
 
+    /// Send one request through the server rate limiter: on HTTP 429,
+    /// wait out `Retry-After` (bounded) and retry exactly once; a second
+    /// 429 surfaces as the distinct, recoverable [`Error::RateLimited`]
+    /// (the failed attempt changed no local state — the next sync simply
+    /// tries again). Every other status passes through for the caller's
+    /// own handling. (Thomas's gate: a burst of syncs must never
+    /// surface a bare "server returned 429" as a generic failure that
+    /// strands the user's confidence in their edit markers.)
+    async fn send_with_limited_retry(
+        &self,
+        build: impl Fn() -> reqwest::RequestBuilder,
+        what: &str,
+    ) -> Result<reqwest::Response> {
+        /// Longest `Retry-After` this client will actually wait: a
+        /// misbehaving or malicious server must not park a sync for hours.
+        const MAX_RETRY_AFTER_SECS: u64 = 30;
+        for attempt in 0..2 {
+            let resp = build()
+                .send()
+                .await
+                .map_err(|_| Error::Sync(format!("{what}: request failed")))?;
+            if resp.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Ok(resp);
+            }
+            if attempt == 1 {
+                return Err(Error::RateLimited);
+            }
+            let wait = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(1)
+                .min(MAX_RETRY_AFTER_SECS);
+            tracing::info!("sync: {what} rate-limited; retrying after {wait}s");
+            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+        }
+        unreachable!("the loop returns on every path")
+    }
+
     /// `POST /v1/bucket` — create a bucket, returning its capability.
     pub async fn create_bucket(&self, req: &BucketCreate) -> Result<String> {
         #[derive(serde::Deserialize)]
@@ -337,12 +413,8 @@ impl SyncClient {
             .push("v1")
             .push("bucket");
         let resp = self
-            .http
-            .post(url)
-            .json(req)
-            .send()
-            .await
-            .map_err(|_| Error::Sync("create_bucket: request failed".into()))?;
+            .send_with_limited_retry(|| self.http.post(url.clone()).json(req), "create_bucket")
+            .await?;
         if !resp.status().is_success() {
             return Err(Error::Sync(format!(
                 "create_bucket: server returned {}",
@@ -362,11 +434,8 @@ impl SyncClient {
         url.query_pairs_mut()
             .append_pair("since", &since.to_string());
         let resp = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .map_err(|_| Error::Sync("list_records: request failed".into()))?;
+            .send_with_limited_retry(|| self.http.get(url.clone()), "list_records")
+            .await?;
         if !resp.status().is_success() {
             return Err(Error::Sync(format!(
                 "list_records: server returned {}",
@@ -385,12 +454,8 @@ impl SyncClient {
     pub async fn put_record(&self, cap: &str, rec: &Record) -> Result<bool> {
         let url = self.bucket_path_url(cap, &["records", &rec.item_id])?;
         let resp = self
-            .http
-            .put(url)
-            .json(rec)
-            .send()
-            .await
-            .map_err(|_| Error::Sync("put_record: request failed".into()))?;
+            .send_with_limited_retry(|| self.http.put(url.clone()).json(rec), "put_record")
+            .await?;
         if resp.status() == reqwest::StatusCode::CONFLICT {
             return Ok(false);
         }
@@ -401,6 +466,150 @@ impl SyncClient {
             )));
         }
         Ok(true)
+    }
+
+    /// `PUT /v1/bucket/{cap}/epoch` — the E4 validated epoch write.
+    /// `Unsupported` means the route is missing (404) — an old server,
+    /// and nothing else; the caller then uses the legacy record path.
+    /// `Conflict` carries the server's CURRENT head epoch, the input the
+    /// stale-upload rebase needs, in one round trip.
+    pub async fn put_epoch(&self, cap: &str, epoch: &DeviceEpoch) -> Result<EpochPutReply> {
+        let url = self.bucket_path_url(cap, &["epoch"])?;
+        let resp = self
+            .send_with_limited_retry(|| self.http.put(url.clone()).json(epoch), "put_epoch")
+            .await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(EpochPutReply::Unsupported);
+        }
+        if resp.status() == reqwest::StatusCode::CONFLICT {
+            let body: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|_| Error::Sync("put_epoch: malformed conflict body".into()))?;
+            let hex_blob = body
+                .get("current_epoch_hex")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| Error::Sync("put_epoch: conflict without a head".into()))?;
+            let raw = hex::decode(hex_blob)
+                .map_err(|_| Error::Sync("put_epoch: malformed conflict head".into()))?;
+            let current: DeviceEpoch = bincode::deserialize(&raw)
+                .map_err(|_| Error::Sync("put_epoch: malformed conflict head".into()))?;
+            return Ok(EpochPutReply::Conflict(current));
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(Error::Sync(format!(
+                "put_epoch: server returned {status}: {body}"
+            )));
+        }
+        Ok(EpochPutReply::Applied)
+    }
+
+    /// The server's epochs page size (it caps a page at 100 rows).
+    const EPOCHS_PAGE_SIZE: usize = 100;
+    /// Safety bound so a misbehaving server cannot page forever.
+    const EPOCHS_MAX_ROWS: usize = 10_000;
+
+    /// `GET /v1/bucket/{cap}/epochs?after=N` — the E4 gap-healing read.
+    /// `Ok(None)` is the old-server answer (404): the caller heals via
+    /// the legacy record row instead, and remembers not to ask again.
+    pub async fn epochs_after(&self, cap: &str, after: u64) -> Result<Option<Vec<DeviceEpoch>>> {
+        let url = self.bucket_path_url(cap, &["epochs"])?;
+        let resp = self
+            .send_with_limited_retry(
+                || {
+                    self.http
+                        .get(url.clone())
+                        .query(&[("after", after.to_string())])
+                },
+                "epochs_after",
+            )
+            .await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(Error::Sync(format!(
+                "epochs_after: server returned {}",
+                resp.status()
+            )));
+        }
+        let rows: Vec<EpochRowJson> = resp
+            .json()
+            .await
+            .map_err(|_| Error::Sync("epochs_after: malformed body".into()))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let raw = hex::decode(row.blob_hex)
+                .map_err(|_| Error::Sync("epochs_after: malformed blob".into()))?;
+            out.push(
+                bincode::deserialize(&raw)
+                    .map_err(|_| Error::Sync("epochs_after: malformed epoch".into()))?,
+            );
+        }
+        Ok(Some(out))
+    }
+
+    /// Fetches EVERY epoch row after `after`, paging until a short page
+    /// comes back. A single `epochs_after` call only sees the first
+    /// page (100 rows), so `rows.last()` is not the server's true head
+    /// once a bucket holds more than a page of history — the backfill's
+    /// fork check must run against the true head, and gap-healing must
+    /// not stop mid-gap. `Ok(None)` means the endpoint does not exist
+    /// (old server), same as `epochs_after`. A 404 on a LATER page is
+    /// refused with an error ("endpoint vanished mid-fetch") — the
+    /// endpoint answered the first page, so it exists; a vanishing act
+    /// mid-fetch means the answer set is untrusted, not complete.
+    pub async fn epochs_all(&self, cap: &str, after: u64) -> Result<Option<Vec<DeviceEpoch>>> {
+        let mut out = Vec::new();
+        let mut cursor = after;
+        let mut first_page = true;
+        loop {
+            match self.epochs_after(cap, cursor).await? {
+                None if first_page => return Ok(None),
+                // A 404 on a LATER page is not end-of-data: it means the
+                // server cut us off mid-chain. Refuse rather than feed
+                // the fork check a head the server made up.
+                None => {
+                    return Err(Error::Sync(
+                        "epochs_all: endpoint vanished mid-fetch".into(),
+                    ));
+                }
+                Some(page) => {
+                    first_page = false;
+                    let full = page.len() >= Self::EPOCHS_PAGE_SIZE;
+                    // The server is untrusted: every row's id must be
+                    // strictly greater than the previous one and greater
+                    // than the cursor we asked after. Out-of-order or
+                    // repeating ids are refused (and repeating ids would
+                    // otherwise loop until the row cap).
+                    let mut prev = cursor;
+                    for row in &page {
+                        if row.epoch_id <= prev {
+                            return Err(Error::Sync(format!(
+                                "epochs_all: server returned non-increasing id {} after {prev}",
+                                row.epoch_id
+                            )));
+                        }
+                        prev = row.epoch_id;
+                    }
+                    if let Some(last) = page.last() {
+                        cursor = last.epoch_id;
+                    }
+                    out.extend(page);
+                    if out.len() >= Self::EPOCHS_MAX_ROWS {
+                        return Err(Error::Sync(
+                            "epochs_all: server never stops paging (row cap)".into(),
+                        ));
+                    }
+                    if !full {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(Some(out))
     }
 
     /// `GET /v1/bucket/{cap}/devices` — every device the server currently
@@ -419,11 +628,8 @@ impl SyncClient {
     pub async fn list_devices(&self, cap: &str) -> Result<Vec<DeviceEntry>> {
         let url = self.bucket_path_url(cap, &["devices"])?;
         let resp = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .map_err(|_| Error::Sync("list_devices: request failed".into()))?;
+            .send_with_limited_retry(|| self.http.get(url.clone()), "list_devices")
+            .await?;
         if !resp.status().is_success() {
             return Err(Error::Sync(format!(
                 "list_devices: server returned {}",
@@ -447,12 +653,8 @@ impl SyncClient {
     pub async fn add_device(&self, cap: &str, entry: &DeviceEntry) -> Result<bool> {
         let url = self.bucket_path_url(cap, &["devices"])?;
         let resp = self
-            .http
-            .post(url)
-            .json(entry)
-            .send()
-            .await
-            .map_err(|_| Error::Sync("add_device: request failed".into()))?;
+            .send_with_limited_retry(|| self.http.post(url.clone()).json(entry), "add_device")
+            .await?;
         if resp.status() == reqwest::StatusCode::CONFLICT {
             return Ok(false);
         }
@@ -483,12 +685,8 @@ impl SyncClient {
     ) -> Result<bool> {
         let url = self.bucket_path_url(cap, &["devices", &hex::encode(target)])?;
         let resp = self
-            .http
-            .delete(url)
-            .json(req)
-            .send()
-            .await
-            .map_err(|_| Error::Sync("revoke_device: request failed".into()))?;
+            .send_with_limited_retry(|| self.http.delete(url.clone()).json(req), "revoke_device")
+            .await?;
         if resp.status() == reqwest::StatusCode::CONFLICT {
             return Ok(false);
         }
@@ -501,69 +699,153 @@ impl SyncClient {
         Ok(true)
     }
 
-    /// `POST /v1/bucket/{cap}/pair/{recipient_pub}` — deposit an opaque,
-    /// one-time X3DH-pairing payload (C2 Task 3; see `crate::pair` and
-    /// `rvault_proto::PairingPayload`). The server only ever sees ciphertext
-    /// here: it cannot decrypt what it stores.
-    pub async fn pair_deposit(
+    /// `PUT /v1/pairbox/{slot_hash}/{slot}` — write a pairbox slot (R6,
+    /// spec §6.5). `slot_hash` is H(token) hex — the raw token never
+    /// crosses the wire. Returns `Ok(false)` on a one-write conflict
+    /// (409: different content already present); an idempotent replay of
+    /// the same write is `Ok(true)`.
+    pub async fn pairbox_put(
         &self,
-        cap: &str,
-        payload: &rvault_proto::PairingPayload,
+        slot_hash: &[u8; 32],
+        slot: &str,
+        writer_pub: &[u8; 32],
+        body: &[u8],
+        sig: &[u8],
+        bucket: Option<&str>,
     ) -> Result<()> {
-        let url = self.bucket_path_url(cap, &["pair", &hex::encode(payload.recipient_pub)])?;
+        let url = format!(
+            "{}/v1/pairbox/{}/{}",
+            self.base_url.trim_end_matches('/'),
+            hex::encode(slot_hash),
+            slot
+        );
+        let mut req = serde_json::json!({
+            "writer_pub": hex::encode(writer_pub),
+            "body": hex::encode(body),
+            "sig": hex::encode(sig),
+        });
+        if let Some(cap) = bucket {
+            req["bucket"] = serde_json::Value::String(cap.to_string());
+        }
         let resp = self
-            .http
-            .post(url)
-            .json(payload)
-            .send()
-            .await
-            .map_err(|_| Error::Sync("pair_deposit: request failed".into()))?;
+            .send_with_limited_retry(|| self.http.put(url.clone()).json(&req), "pairbox_put")
+            .await?;
+        // R6 (Thomas's review): a conflict is not a boolean to ignore —
+        // it is the clearest sign of interception (or a reused code), and
+        // a burn is final. Both are typed errors so the ceremony aborts.
+        if resp.status() == reqwest::StatusCode::CONFLICT {
+            return Err(Error::PairingConflict);
+        }
+        if resp.status() == reqwest::StatusCode::GONE {
+            return Err(Error::PairingBurned);
+        }
         if !resp.status().is_success() {
             return Err(Error::Sync(format!(
-                "pair_deposit: server returned {}",
+                "pairbox_put: server returned {}",
                 resp.status()
             )));
         }
         Ok(())
     }
 
-    /// `GET /v1/bucket/{cap}/pair/{self_pub}?sig=<hex>` — fetch AND CONSUME
-    /// the one-time pairing payload addressed to `self_pub`. `sig` must be a
-    /// valid Ed25519 signature by `self_pub` over
-    /// `rvault_proto::pairing_fetch_bytes(cap, self_pub)` (proof of key
-    /// possession, not merely holding the capability); the caller
-    /// (`crate::pair`) is responsible for producing it.
-    pub async fn pair_fetch(
+    /// `GET /v1/pairbox/{slot_hash}/{slot}` — read a slot, `Ok(None)` when
+    /// absent or expired. For the `deposit` slot, `fetcher` must be
+    /// `Some((b_identity_pub, sig over pairbox_fetch_bytes))` — the server
+    /// gates the deposit on the join writer's key.
+    pub async fn pairbox_get(
         &self,
-        cap: &str,
-        self_pub: &[u8; 32],
-        sig: &[u8],
-    ) -> Result<rvault_proto::PairingPayload> {
-        let mut url = self.bucket_path_url(cap, &["pair", &hex::encode(self_pub)])?;
-        url.query_pairs_mut().append_pair("sig", &hex::encode(sig));
+        slot_hash: &[u8; 32],
+        slot: &str,
+        fetcher: Option<(&[u8; 32], &[u8])>,
+    ) -> Result<Option<PairboxSlotView>> {
+        let mut url = format!(
+            "{}/v1/pairbox/{}/{}",
+            self.base_url.trim_end_matches('/'),
+            hex::encode(slot_hash),
+            slot
+        );
+        if let Some((pub_key, sig)) = fetcher {
+            url = format!(
+                "{url}?pub={}&sig={}",
+                hex::encode(pub_key),
+                hex::encode(sig)
+            );
+        }
         let resp = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .map_err(|_| Error::Sync("pair_fetch: request failed".into()))?;
+            .send_with_limited_retry(|| self.http.get(url.clone()), "pairbox_get")
+            .await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
         if !resp.status().is_success() {
             return Err(Error::Sync(format!(
-                "pair_fetch: server returned {}",
+                "pairbox_get: server returned {}",
                 resp.status()
             )));
         }
-        resp.json()
+        let v: serde_json::Value = resp
+            .json()
             .await
-            .map_err(|_| Error::Sync("pair_fetch: malformed response".into()))
+            .map_err(|_| Error::Sync("pairbox_get: malformed response".into()))?;
+        let hex_field = |name: &str| -> Result<Vec<u8>> {
+            hex::decode(
+                v[name]
+                    .as_str()
+                    .ok_or_else(|| Error::Sync("pairbox_get: malformed response".into()))?,
+            )
+            .map_err(|_| Error::Sync("pairbox_get: malformed response".into()))
+        };
+        let writer_vec = hex_field("writer_pub")?;
+        let writer_pub: [u8; 32] = writer_vec
+            .try_into()
+            .map_err(|_| Error::Sync("pairbox_get: malformed writer".into()))?;
+        Ok(Some(PairboxSlotView {
+            writer_pub,
+            body: hex_field("body")?,
+            sig: hex_field("sig")?,
+        }))
+    }
+
+    /// `DELETE /v1/pairbox/{slot_hash}/{slot}` — delete a slot as its
+    /// writer (signature over `pairbox_delete_bytes`).
+    pub async fn pairbox_delete(
+        &self,
+        slot_hash: &[u8; 32],
+        slot: &str,
+        writer_pub: &[u8; 32],
+        sig: &[u8],
+    ) -> Result<()> {
+        let url = format!(
+            "{}/v1/pairbox/{}/{}",
+            self.base_url.trim_end_matches('/'),
+            hex::encode(slot_hash),
+            slot
+        );
+        let req = serde_json::json!({
+            "writer_pub": hex::encode(writer_pub),
+            "sig": hex::encode(sig),
+        });
+        let resp = self
+            .send_with_limited_retry(
+                || self.http.delete(url.clone()).json(&req),
+                "pairbox_delete",
+            )
+            .await?;
+        if !resp.status().is_success() {
+            return Err(Error::Sync(format!(
+                "pairbox_delete: server returned {}",
+                resp.status()
+            )));
+        }
+        Ok(())
     }
 
     /// `POST /v1/bucket/{cap}/queue/{recipient_pub}` — deposit one opaque,
     /// ratchet-encrypted delta into a recipient device's relay queue (E2/E3;
     /// see `rvault_server::app::queue_deposit`). The server only ever sees
     /// `delta.ct` as opaque bytes: it holds no ratchet state and cannot
-    /// decrypt it, the same blind-relay boundary as [`SyncClient::pair_deposit`]
-    /// and [`SyncClient::put_record`]. The caller is responsible for having
+    /// decrypt it, the same blind-relay boundary as
+    /// [`SyncClient::put_record`]. The caller is responsible for having
     /// produced `delta.sig` (an Ed25519 signature by `delta.sender_pub` over
     /// [`queue_deposit_bytes`]) and for setting `delta.seq = 0` — this method
     /// is a thin HTTP wrapper that performs no signing. Returns the
@@ -575,12 +857,8 @@ impl SyncClient {
         }
         let url = self.bucket_path_url(cap, &["queue", &hex::encode(delta.recipient_pub)])?;
         let resp = self
-            .http
-            .post(url)
-            .json(delta)
-            .send()
-            .await
-            .map_err(|_| Error::Sync("queue_deposit: request failed".into()))?;
+            .send_with_limited_retry(|| self.http.post(url.clone()).json(delta), "queue_deposit")
+            .await?;
         if !resp.status().is_success() {
             return Err(Error::Sync(format!(
                 "queue_deposit: server returned {}",
@@ -614,11 +892,8 @@ impl SyncClient {
             .append_pair("sig", &hex::encode(sig))
             .append_pair("since", &since.to_string());
         let resp = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .map_err(|_| Error::Sync("list_queue: request failed".into()))?;
+            .send_with_limited_retry(|| self.http.get(url.clone()), "list_queue")
+            .await?;
         if !resp.status().is_success() {
             return Err(Error::Sync(format!(
                 "list_queue: server returned {}",
@@ -818,8 +1093,15 @@ impl Vault {
         // abort a sync — carry-forward #5, "non-blocking is absolute".
         let pushed = self.push_records(&client, &cap).await?;
         let deltas_pushed = self.push_deltas(&client, &cap).await;
-        let pulled = self.pull_records(&client, &cap).await?;
-        let (deltas_applied, keys_installed) = self.pull_deltas(&client, &cap).await;
+        // The authorized-device set is fetched ONCE per sync and shared by
+        // the record pull, the epoch gap-heal and the delta pull (Thomas,
+        // gate: two `list_devices` per sync was half the chatter that
+        // tripped the server's burst limit in a pairing round trip). The
+        // delta push keeps its own lazy fetch: it only runs while a key
+        // envelope is pending, and fails closed on its own.
+        let authorized = self.authorized_devices(&client, &cap).await?;
+        let pulled = self.pull_records(&client, &cap, &authorized).await?;
+        let (deltas_applied, keys_installed) = self.pull_deltas(&client, &cap, &authorized).await;
 
         Ok(SyncReport {
             pushed,
@@ -942,7 +1224,15 @@ impl Vault {
             rec.sig = id.sign(&signing_bytes).to_vec();
             if client.put_record(cap, &rec).await? {
                 pushed += 1;
+                // The edit is confirmed on the server: the concurrent-edit
+                // marker for this id is done.
+                self.edit_base_clear(&rec.item_id)?;
             }
+            // A rejected push of a marked edit is the 409 case (the
+            // server holds a version at or above ours — the other
+            // device's edit won the race): the marker stays, and this
+            // same sync's pull applies the conflict rule (adopt theirs,
+            // keep ours as a conflict copy).
         }
         Ok(pushed)
     }
@@ -992,9 +1282,13 @@ impl Vault {
     /// authenticated everything else about the record, so a malicious
     /// server can at worst choose to omit/reorder records it returns (a
     /// pre-existing availability limitation), never forge one.
-    async fn pull_records(&self, client: &SyncClient, cap: &str) -> Result<usize> {
+    async fn pull_records(
+        &self,
+        client: &SyncClient,
+        cap: &str,
+        authorized: &HashSet<[u8; 32]>,
+    ) -> Result<usize> {
         let cursor = self.sync_cursor()?;
-        let authorized = self.authorized_devices(client, cap).await?;
 
         let records = client.list_records(cap, cursor).await?;
         let mut pulled = 0usize;
@@ -1023,7 +1317,69 @@ impl Vault {
             self.store()
                 .put_meta(META_SYNC_CURSOR, &max_seq.to_le_bytes())?;
         }
+        self.heal_epoch_gap(client, cap, authorized).await?;
         Ok(pulled)
+    }
+
+    /// E4 gap-heal: the legacy 0xFE record row only ever carries the
+    /// LATEST epoch, so a client more than one epoch behind cannot chain
+    /// from it. When the epochs endpoint answers, fetch what was missed
+    /// and apply each in order through the same fully-validated path;
+    /// when it 404s (an old server, and nothing else), remember not to
+    /// ask again. Failures degrade to the legacy row, never to skipping
+    /// validation.
+    async fn heal_epoch_gap(
+        &self,
+        client: &SyncClient,
+        cap: &str,
+        authorized: &HashSet<[u8; 32]>,
+    ) -> Result<()> {
+        let known_old_server = self
+            .store()
+            .get_meta(META_EPOCH_ENDPOINT)?
+            .map(|v| v == b"0")
+            .unwrap_or(false);
+        let after = crate::epoch::load_current(self.store(), cap)?
+            .map(|h| h.epoch_id)
+            .unwrap_or(0);
+        // Even while the endpoint is remembered as unavailable, probe it
+        // once per sync: the server may have been upgraded since, and
+        // nothing would otherwise send the client back to the endpoint.
+        // A 404 stays quiet (still an old server); an answer flips the
+        // flag and heals.
+        match client.epochs_all(cap, after).await {
+            Ok(None) => {
+                // Old server: remember, and keep healing via the record row.
+                if self.store().put_meta(META_EPOCH_ENDPOINT, b"0").is_err() {
+                    tracing::warn!("epoch: failed to persist endpoint-unavailable flag");
+                }
+                if !known_old_server {
+                    tracing::info!("epoch: epochs endpoint unavailable; using the record row");
+                }
+            }
+            Ok(Some(epochs)) => {
+                if self.store().put_meta(META_EPOCH_ENDPOINT, b"1").is_err() {
+                    tracing::warn!("epoch: failed to persist endpoint-available flag");
+                }
+                for epoch in epochs {
+                    match self.apply_pulled_epoch(cap, &epoch, authorized)? {
+                        crate::epoch::EpochApply::Rejected(why) => {
+                            tracing::warn!("epoch: gap-heal epoch rejected: {why}")
+                        }
+                        crate::epoch::EpochApply::IgnoredStale => {}
+                        other => {
+                            tracing::info!("epoch: gap-heal applied ({other:?})");
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                // A flaky endpoint degrades to the legacy record row; the
+                // flag is left untouched so a later sync tries again.
+                tracing::warn!("epoch: gap-heal fetch failed: {e}");
+            }
+        }
+        Ok(())
     }
 
     /// Computes the founder-anchored trusted-device set for `cap` exactly as
@@ -1041,6 +1397,30 @@ impl Vault {
             // prune either.
             return Ok(HashSet::new());
         };
+        // E5 cutover (spec §5.9 step 4, the maintainer's decision): with an
+        // epoch held, admission comes from the locally VALIDATED epoch set
+        // alone — no walk, no tombstones, no known-set. This is also exactly
+        // the set `apply_pulled_epoch`'s two consumers want: challenger
+        // validation compares against the HELD epoch's devices, and the
+        // genesis-trust check is unreachable while an epoch is held.
+        if let Some(current) = crate::epoch::load_current(self.store(), cap)? {
+            let trusted: HashSet<[u8; 32]> = current.devices.into_iter().collect();
+            // Sessions with peers outside the epoch set must die: `push_deltas`
+            // sends record deltas to EVERY session peer, so a lingering
+            // session would keep feeding a removed device items the record
+            // path already refuses it. (Legitimate sessions only ever exist
+            // for in-epoch devices: a device joins the epoch before pairing.)
+            if let Ok(peers) = list_session_peers(self.store()) {
+                for peer in peers {
+                    if !trusted.contains(&peer) && delete_session(self.store(), &peer).is_err() {
+                        tracing::warn!("epoch: failed to delete a removed peer's session");
+                    }
+                }
+            }
+            return Ok(trusted);
+        }
+        // Pre-genesis legacy bucket: the walk + tombstone path below still
+        // applies (an unmigrated bucket's only revocation mechanism).
         let devices = client.list_devices(cap).await?;
         let mut trusted = verified_authorized_devices(cap, &founder, &devices);
 
@@ -1141,11 +1521,79 @@ impl Vault {
         let Some(item_type) = item_type_from_tag(rec.item_type_tag) else {
             return Ok(RecordVerdict::Superseded); // unrecognized item type (e.g. a newer client's)
         };
-        let local_version = self
-            .store()
-            .get(&rec.item_id)?
-            .map(|s| s.version)
-            .unwrap_or(0);
+        let local = self.store().get(&rec.item_id)?;
+        let local_version = local.as_ref().map(|s| s.version).unwrap_or(0);
+        // Concurrent-edit detection (Thomas): a marker `id → base` means
+        // an unpushed local edit or delete. An incoming record with
+        // `version > base` — INCLUDING the equal-version different-body
+        // textbook case (`base + 1` on both sides) — is a conflict:
+        // adopt the incoming record, but keep the local version as a
+        // recoverable conflict copy (a normal synced item; only the
+        // marker map stays local). Identical content is just our own
+        // push echoing back: the edit is confirmed, clear the marker.
+        if let Some(base) = self.edit_base(&rec.item_id)? {
+            if rec.version > base {
+                let identical = local
+                    .as_ref()
+                    .map(|s| s.version == rec.version && s.ct == rec.ct)
+                    .unwrap_or(false);
+                if identical {
+                    // Our own push echoing back: the edit is confirmed.
+                    self.edit_base_clear(&rec.item_id)?;
+                } else if local.is_some() {
+                    // Conflict: keep the local version as a recoverable
+                    // conflict copy, then ADOPT the winner — including at
+                    // EQUAL version (the textbook case: both sides edited
+                    // from the same base to base+1; the version check
+                    // below would otherwise swallow the adoption). The
+                    // copy, the adoption and the marker clear commit in
+                    // ONE transaction (Thomas): a crash between them
+                    // would resurrect the silent drop.
+                    let copy = self.prepare_conflict_copy(&rec.item_id)?;
+                    tracing::info!(
+                        "sync: concurrent edit on {}; local version kept as a conflict copy",
+                        rec.item_id
+                    );
+                    let adopt = (rec.version >= local_version).then(|| SealedItem {
+                        id: rec.item_id.clone(),
+                        item_type,
+                        version: rec.version,
+                        key_id: rec.key_id,
+                        nonce: rec.nonce,
+                        ct: rec.ct.clone(),
+                    });
+                    let item_id = rec.item_id.clone();
+                    let adopted = adopt.is_some();
+                    self.store().atomic(|conn| {
+                        if let Some(c) = &copy {
+                            crate::store::upsert_conn(conn, c)?;
+                        }
+                        if let Some(a) = &adopt {
+                            crate::store::upsert_conn(conn, a)?;
+                        }
+                        // clear the marker inside the same transaction
+                        let mut map: std::collections::HashMap<String, u64> =
+                            match crate::store::get_meta_conn(conn, Vault::META_EDIT_BASES)? {
+                                Some(raw) => serde_json::from_slice(&raw)?,
+                                None => Default::default(),
+                            };
+                        if map.remove(&item_id).is_some() {
+                            crate::store::put_meta_conn(
+                                conn,
+                                Vault::META_EDIT_BASES,
+                                &serde_json::to_vec(&map)?,
+                            )?;
+                        }
+                        Ok(())
+                    })?;
+                    if adopted {
+                        return Ok(RecordVerdict::Applied);
+                    }
+                } else {
+                    self.edit_base_clear(&rec.item_id)?;
+                }
+            }
+        }
         if rec.version <= local_version {
             return Ok(RecordVerdict::Superseded); // never downgrade; equal is already applied
         }
@@ -1492,7 +1940,12 @@ impl Vault {
     /// the queue cursor advances past EVERY processed delta — applied,
     /// superseded, or dropped-as-undecryptable — so a poison delta cannot
     /// wedge the queue (carry-forward #5; see [`META_QUEUE_CURSOR`]).
-    async fn pull_deltas(&mut self, client: &SyncClient, cap: &str) -> (usize, usize) {
+    async fn pull_deltas(
+        &mut self,
+        client: &SyncClient,
+        cap: &str,
+        authorized: &HashSet<[u8; 32]>,
+    ) -> (usize, usize) {
         let id = match self.device_identity() {
             Ok(id) => id,
             Err(_) => {
@@ -1515,14 +1968,11 @@ impl Vault {
         // decrypts most cleanly in order; sort defensively before processing.
         deltas.sort_by_key(|delta| delta.seq);
 
-        // Re-verify decrypted records against the same authorized-device set
-        // the record path uses. If it can't be computed, still drain the queue
-        // (advancing the cursor) but apply nothing — records remain the
-        // source of truth.
-        let authorized = self
-            .authorized_devices(client, cap)
-            .await
-            .unwrap_or_default();
+        // Re-verify decrypted records against the same authorized-device
+        // set the record path uses — computed once per sync by the caller
+        // (a second `list_devices` here was half the chatter that tripped
+        // the server's burst limit, gate). Records remain the source
+        // of truth.
 
         let mut applied = 0usize;
         let mut keys_installed = 0usize;
@@ -1971,6 +2421,7 @@ impl Vault {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::item::SEAL_NONE;
     // SEAL_V2 is used only by these tests' sample `Record`s (production push
     // paths now label outgoing records SEAL_V3); import it here so the
     // module-level imports stay free of test-only names.
@@ -2056,6 +2507,8 @@ mod tests {
             url: None,
             notes: None,
             totp: None,
+            conflict_of: None,
+            conflicted_at: None,
         }
     }
 
@@ -2157,9 +2610,11 @@ mod tests {
         assert_eq!(b.get(&id2).unwrap().title(), "Email");
         match &b.get(&id1).unwrap().body {
             crate::ItemBody::Login(l) => assert_eq!(l.password, "hunter2"),
+            crate::ItemBody::Deleted => panic!("not a delete marker"),
         }
         match &b.get(&id2).unwrap().body {
             crate::ItemBody::Login(l) => assert_eq!(l.password, "correct-horse"),
+            crate::ItemBody::Deleted => panic!("not a delete marker"),
         }
 
         // Zero-knowledge assertion: the server's on-disk SQLite database
@@ -2308,6 +2763,7 @@ mod tests {
         assert_eq!(b.get(&id2).unwrap().title(), "Email");
         match &b.get(&id2).unwrap().body {
             crate::ItemBody::Login(l) => assert_eq!(l.password, "correct-horse"),
+            crate::ItemBody::Deleted => panic!("not a delete marker"),
         }
     }
 
@@ -2689,6 +3145,7 @@ mod tests {
         assert_eq!(a.get(&id).unwrap().title(), "Vault");
         match &a.get(&id).unwrap().body {
             crate::ItemBody::Login(l) => assert_eq!(l.password, "sh4red"),
+            crate::ItemBody::Deleted => panic!("not a delete marker"),
         }
     }
 
@@ -2902,7 +3359,10 @@ mod tests {
             .unwrap();
 
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let pulled = rt.block_on(v.pull_records(&client, &cap)).unwrap();
+        let authorized = rt.block_on(v.authorized_devices(&client, &cap)).unwrap();
+        let pulled = rt
+            .block_on(v.pull_records(&client, &cap, &authorized))
+            .unwrap();
 
         assert_eq!(
             pulled, 0,
@@ -3065,6 +3525,7 @@ mod tests {
         assert_eq!(b.get(&id).unwrap().title(), "GitHub");
         match &b.get(&id).unwrap().body {
             crate::ItemBody::Login(l) => assert_eq!(l.password, "hunter2"),
+            crate::ItemBody::Deleted => panic!("not a delete marker"),
         }
     }
 
@@ -3102,6 +3563,7 @@ mod tests {
         assert_eq!(b.get(&id).unwrap().title(), "Email");
         match &b.get(&id).unwrap().body {
             crate::ItemBody::Login(l) => assert_eq!(l.password, "correct-horse"),
+            crate::ItemBody::Deleted => panic!("not a delete marker"),
         }
     }
 
@@ -3188,6 +3650,7 @@ mod tests {
         );
         match &a.get(&id).unwrap().body {
             crate::ItemBody::Login(l) => assert_eq!(l.password, "hunter2"),
+            crate::ItemBody::Deleted => panic!("not a delete marker"),
         }
     }
 
@@ -3916,6 +4379,7 @@ mod tests {
         assert_eq!(b.get(&id).unwrap().title(), "GitHub");
         match &b.get(&id).unwrap().body {
             crate::ItemBody::Login(l) => assert_eq!(l.password, "hunter2"),
+            crate::ItemBody::Deleted => panic!("not a delete marker"),
         }
 
         // Idempotent: a second B sync installs nothing more (per-peer watermark).
@@ -4814,6 +5278,20 @@ mod tests {
         rec
     }
 
+    /// A deterministic sealed label for fabricated-epoch tests (opaque
+    /// to the wire; stable bytes so rule-4 comparisons work).
+    fn sealed_label(pk: [u8; 32], name: &str) -> ([u8; 32], rvault_proto::SealedLabel) {
+        use sha2::{Digest, Sha256};
+        let h = Sha256::digest(format!("{name}|{}", hex::encode(pk)).as_bytes());
+        let mut key_tag = [0u8; 4];
+        let mut nonce = [0u8; 12];
+        let mut ct = [0u8; 80];
+        key_tag.copy_from_slice(&h[..4]);
+        nonce.copy_from_slice(&h[4..16]);
+        ct.copy_from_slice(&h[16..32].repeat(5)[..80]);
+        (pk, rvault_proto::SealedLabel { key_tag, nonce, ct })
+    }
+
     /// The genesis epoch a fresh single-device bucket would produce:
     /// the vault's own device as sole member, admin and signer.
     fn own_genesis_epoch(v: &Vault, cap: &str) -> rvault_proto::DeviceEpoch {
@@ -4824,7 +5302,7 @@ mod tests {
             predecessor_hash: [0u8; 32],
             devices: vec![own],
             admins: vec![own],
-            labels: vec![(own, "this phone".to_string())],
+            labels: vec![sealed_label(own, "this phone")],
             flags: 0,
             op_counter: 1,
             signer_pub: own,
@@ -4888,18 +5366,9 @@ mod tests {
         let atk = attacker.verifying_key().to_bytes();
         let mut devices = vec![own, atk];
         devices.sort();
-        let mut labels: Vec<([u8; 32], String)> = devices
+        let mut labels: Vec<([u8; 32], rvault_proto::SealedLabel)> = devices
             .iter()
-            .map(|pk| {
-                (
-                    *pk,
-                    if *pk == atk {
-                        "attacker".into()
-                    } else {
-                        "phone".into()
-                    },
-                )
-            })
+            .map(|pk| sealed_label(*pk, if *pk == atk { "attacker" } else { "phone" }))
             .collect();
         labels.sort_by_key(|(pk, _)| *pk);
         let mut epoch = rvault_proto::DeviceEpoch {
@@ -4997,7 +5466,7 @@ mod tests {
             admins: vec![a],
             labels: devices
                 .iter()
-                .map(|pk| (*pk, if *pk == a { "a".into() } else { "x".into() }))
+                .map(|pk| sealed_label(*pk, if *pk == a { "a" } else { "x" }))
                 .collect(),
             flags: 0,
             op_counter: 1,
@@ -5008,6 +5477,34 @@ mod tests {
             .sign(&rvault_proto::epoch_signing_bytes(cap, &e))
             .to_vec();
         e
+    }
+
+    /// A signed single-device chain of `n` epochs (genesis + successors)
+    /// from this vault's own identity — for paging/backfill fixtures.
+    fn chain_epochs(v: &Vault, cap: &str, n: u64) -> Vec<rvault_proto::DeviceEpoch> {
+        let id = v.device_identity().unwrap();
+        let a = id.verifying_key.to_bytes();
+        let mut out = Vec::new();
+        let mut prev_hash = [0u8; 32];
+        for i in 1..=n {
+            let mut e = rvault_proto::DeviceEpoch {
+                epoch_id: i,
+                predecessor_hash: prev_hash,
+                devices: vec![a],
+                admins: vec![a],
+                labels: vec![sealed_label(a, "a")],
+                flags: 0,
+                op_counter: i,
+                signer_pub: a,
+                sig: vec![],
+            };
+            e.sig = id
+                .sign(&rvault_proto::epoch_signing_bytes(cap, &e))
+                .to_vec();
+            prev_hash = rvault_proto::device_epoch_hash(cap, &e);
+            out.push(e);
+        }
+        out
     }
 
     /// Hold `epoch` locally by applying it through the pull path.
@@ -5060,7 +5557,7 @@ mod tests {
             predecessor_hash: [0u8; 32],
             devices: devices.clone(),
             admins: vec![b],
-            labels: devices.iter().map(|pk| (*pk, "d".to_string())).collect(),
+            labels: devices.iter().map(|pk| sealed_label(*pk, "d")).collect(),
             flags: 0,
             op_counter: 1,
             signer_pub: b,
@@ -5274,7 +5771,7 @@ mod tests {
             predecessor_hash: [0u8; 32],
             devices: devices.clone(),
             admins: sorted(vec![a, b]),
-            labels: devices.iter().map(|pk| (*pk, "d".to_string())).collect(),
+            labels: devices.iter().map(|pk| sealed_label(*pk, "d")).collect(),
             flags: 0,
             op_counter: 1,
             signer_pub: a,
@@ -5312,16 +5809,7 @@ mod tests {
             admins: sorted(vec![a, b]),
             labels: devices
                 .iter()
-                .map(|pk| {
-                    (
-                        *pk,
-                        if *pk == x {
-                            "renamed".to_string()
-                        } else {
-                            "d".to_string()
-                        },
-                    )
-                })
+                .map(|pk| sealed_label(*pk, if *pk == x { "renamed" } else { "d" }))
                 .collect(),
             flags: 0,
             op_counter: 2,
@@ -5372,13 +5860,14 @@ mod tests {
         assert!(records
             .iter()
             .any(|r| r.item_type_tag == rvault_proto::EPOCH_ITEM_TYPE_TAG && r.version == 3));
-        // §5.9 dual-write: the pre-marker removal also wrote the
-        // tombstone pre-epoch clients prune on.
+        // E5 cutover: the removal writes NO tombstone — the epoch is the
+        // only device-state mechanism, and the server refuses 0xFF writes
+        // post-genesis (the pre-genesis dual-write this asserted is gone).
         assert!(
-            records
+            !records
                 .iter()
                 .any(|r| r.item_id == crate::tombstone::tombstone_item_id(&x)),
-            "the removal dual-writes a tombstone while the window is open"
+            "post-cutover removals dual-write nothing"
         );
     }
 
@@ -5391,8 +5880,21 @@ mod tests {
         let cap =
             String::from_utf8(v.store().get_meta(META_SYNC_CAPABILITY).unwrap().unwrap()).unwrap();
         let a = own_pub(&v);
-        let x = skey(0x58).verifying_key().to_bytes();
+        let x_key = skey(0x58);
+        let x = x_key.verifying_key().to_bytes();
 
+        // E4: the server's genesis anchor is its own walk, so x must be
+        // authorized there before the genesis can land.
+        let rt0 = tokio::runtime::Runtime::new().unwrap();
+        let client0 = SyncClient::new(&server.url);
+        let id0 = v.device_identity().unwrap();
+        rt0.block_on(async {
+            let op = next_device_op_counter(&client0.list_devices(&cap).await.unwrap());
+            client0
+                .add_device(&cap, &signed_entry(&cap, &x_key, &id0, op))
+                .await
+                .unwrap();
+        });
         hold(&v, &cap, &two_device_genesis(&v, &cap, x), &[a, x]);
         let mut v = v;
         // Only the explicit marker flow sets the flag; a freshness epoch
@@ -5438,19 +5940,1122 @@ mod tests {
         let x = skey(0x58).verifying_key().to_bytes();
         hold(&v, cap, &two_device_genesis(&v, cap, x), &[a, x]);
 
-        // Builders refuse them outright (validation agrees).
+        // Builders refuse them outright (seal-time validation).
         assert!(v.epoch_build_rename(&x, "tablet\u{202E}phone").is_err());
         assert!(v.epoch_build_rename(&x, "tab\u{0007}let").is_err());
-        // And a crafted wire epoch with a bidi override is rejected by
-        // structural validation.
-        let mut bad = two_device_genesis(&v, cap, x);
-        bad.labels[0].1 = "a\u{202E}".into();
-        assert!(matches!(
-            crate::epoch::validate_structure(&bad),
-            Err(crate::epoch::EpochReject::LabelCharacters)
-        ));
+        // Sealed labels are opaque on the wire — the seal/open path is
+        // the only place plaintext enters, and it re-checks at open
+        // (dedicated unit tests in epoch_label).
         // Honest unicode is fine.
         assert!(v.epoch_build_rename(&x, "Jez 的平板").is_ok());
+    }
+
+    #[test]
+    fn sealed_labels_carry_forward_and_only_changes_reseal() {
+        let server = start_server();
+        let dir = tempfile::tempdir().unwrap();
+        let (v, cap) = synced_vault(&dir, &server);
+        let cap = cap.as_str();
+        let a = own_pub(&v);
+        let x = skey(0x58).verifying_key().to_bytes();
+        let prev = two_device_genesis(&v, cap, x);
+        hold(&v, cap, &prev, &[a, x]);
+
+        // Build a rename: the CHANGED label is a fresh seal, the
+        // UNCHANGED label is carried byte-for-byte (rule-4 stays a
+        // byte comparison server-side).
+        let next = v.epoch_build_rename(&x, "new phone").unwrap();
+        let carried = prev.labels.iter().find(|(pk, _)| *pk == a).unwrap().1;
+        let kept = next.labels.iter().find(|(pk, _)| *pk == a).unwrap().1;
+        assert_eq!(carried, kept, "an unchanged label is never re-encrypted");
+        let changed_prev = prev.labels.iter().find(|(pk, _)| *pk == x).unwrap().1;
+        let changed = next.labels.iter().find(|(pk, _)| *pk == x).unwrap().1;
+        assert_ne!(changed_prev, changed, "a renamed label re-seals");
+        // Display opens them (and "Unnamed device" would appear for an
+        // unopenable one — the trust screen is never blocked).
+        let shown = v.epoch_labels_display(&next).unwrap();
+        assert_eq!(
+            shown.iter().find(|(pk, _)| *pk == x).unwrap().1,
+            "new phone"
+        );
+        let _ = cap;
+    }
+
+    #[test]
+    fn backfill_uploads_a_predecessor_replaced_before_it_landed() {
+        // The crash case (Thomas's E4 rule 6): pin e1, then pin e2
+        // before e1 ever flushes — the pending upload is replaced and e1
+        // exists only in our history. The next flush backfills e1, then
+        // lands e2.
+        let server = start_server();
+        let dir = tempfile::tempdir().unwrap();
+        let (v, cap) = synced_vault(&dir, &server);
+        let cap = cap.as_str();
+        let a = own_pub(&v);
+        let x_key = skey(0x58);
+        let x = x_key.verifying_key().to_bytes();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let client = SyncClient::new(&server.url);
+        let id0 = v.device_identity().unwrap();
+        rt.block_on(async {
+            let op = next_device_op_counter(&client.list_devices(&cap).await.unwrap());
+            client
+                .add_device(&cap, &signed_entry(&cap, &x_key, &id0, op))
+                .await
+                .unwrap();
+        });
+
+        // Pin the genesis, never flush; then pin the rename on top —
+        // e1 is replaced before it landed.
+        let e1 = two_device_genesis(&v, cap, x);
+        v.pin_pending_epoch(&e1).unwrap();
+        let e2 = v.epoch_build_rename(&x, "their laptop").unwrap();
+        v.pin_pending_epoch(&e2).unwrap();
+
+        assert_eq!(
+            v.flush_pending_epoch_upload().unwrap(),
+            crate::epoch_flow::EpochFlush::Confirmed
+        );
+        assert!(v.epoch_pending_upload().unwrap().is_none());
+        // The server holds the whole chain: e1 (backfilled) and e2.
+        let chain = rt
+            .block_on(client.epochs_after(cap, 0))
+            .unwrap()
+            .expect("the new server speaks the epochs API");
+        let ids: Vec<u64> = chain.iter().map(|e| e.epoch_id).collect();
+        assert_eq!(ids, vec![1, 2], "the backfill uploaded e1, then e2 landed");
+    }
+
+    #[test]
+    fn a_server_head_we_never_accepted_parks_a_fork_not_a_backfill() {
+        // The fork case (Thomas's E4 rule 3): the server holds a
+        // DIFFERENT e1 than we ever accepted — nothing backfills over
+        // it; the fork is parked.
+        let server = start_server();
+        let dir = tempfile::tempdir().unwrap();
+        let (v, cap) = synced_vault(&dir, &server);
+        let cap = cap.as_str();
+        let a = own_pub(&v);
+        let x_key = skey(0x58);
+        let x = x_key.verifying_key().to_bytes();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let client = SyncClient::new(&server.url);
+        let id0 = v.device_identity().unwrap();
+        rt.block_on(async {
+            let op = next_device_op_counter(&client.list_devices(&cap).await.unwrap());
+            client
+                .add_device(&cap, &signed_entry(&cap, &x_key, &id0, op))
+                .await
+                .unwrap();
+        });
+
+        // We hold our genesis and pin a rename; the server meanwhile
+        // holds a DIFFERENT genesis (same id, other content — here a
+        // different label set, signed by x... no: by a stranger admin).
+        // Simplest competing e1: same devices, different labels, signed
+        // by x (who is in the walk).
+        let ours = two_device_genesis(&v, cap, x);
+        hold(&v, cap, &ours, &[a, x]);
+        let e2 = v.epoch_build_rename(&x, "our rename").unwrap();
+        v.pin_pending_epoch(&e2).unwrap();
+
+        let x_id = skey(0x58);
+        let mut theirs = two_device_genesis(&v, cap, x);
+        theirs.labels = theirs
+            .labels
+            .iter()
+            .map(|(pk, _)| sealed_label(*pk, "their labels"))
+            .collect();
+        theirs.signer_pub = x;
+        theirs.sig = sign_with(&x_id, &rvault_proto::epoch_signing_bytes(cap, &theirs));
+        assert_ne!(
+            rvault_proto::device_epoch_hash(cap, &ours),
+            rvault_proto::device_epoch_hash(cap, &theirs),
+            "the two e1s must genuinely compete"
+        );
+        server
+            .store
+            .put_record(
+                &Capability(cap.to_string()),
+                &epoch_record(cap, &theirs, &x_id),
+            )
+            .unwrap();
+
+        // The flush must NOT backfill over their head: it parks instead.
+        let result = v.flush_pending_epoch_upload().unwrap();
+        assert!(
+            matches!(result, crate::epoch_flow::EpochFlush::RetryLater(_)),
+            "a competing head stops the flush: {result:?}"
+        );
+        assert!(
+            crate::epoch::load_fork(v.store()).unwrap().is_some(),
+            "the competing genesis is parked as a fork"
+        );
+        assert!(
+            v.epoch_pending_upload().unwrap().is_some(),
+            "our pending upload still stands"
+        );
+        // And nothing of ours landed: the server chain is theirs alone.
+        let chain = rt
+            .block_on(client.epochs_after(cap, 0))
+            .unwrap()
+            .expect("epochs API");
+        assert_eq!(chain.len(), 1);
+        assert_eq!(
+            rvault_proto::device_epoch_hash(cap, &chain[0]),
+            rvault_proto::device_epoch_hash(cap, &theirs)
+        );
+    }
+
+    #[test]
+    fn a_tampered_history_row_refuses_the_flush_and_nothing_is_sent() {
+        // Thomas's E4 rule 2: history is local state that could be
+        // altered — the flush re-verifies every row's signature and
+        // chain link before sending anything.
+        let server = start_server();
+        let dir = tempfile::tempdir().unwrap();
+        let (v, cap) = synced_vault(&dir, &server);
+        let cap = cap.as_str();
+        let a = own_pub(&v);
+        let x_key = skey(0x58);
+        let x = x_key.verifying_key().to_bytes();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let client = SyncClient::new(&server.url);
+        let id0 = v.device_identity().unwrap();
+        rt.block_on(async {
+            let op = next_device_op_counter(&client.list_devices(&cap).await.unwrap());
+            client
+                .add_device(&cap, &signed_entry(&cap, &x_key, &id0, op))
+                .await
+                .unwrap();
+        });
+        let e1 = two_device_genesis(&v, cap, x);
+        v.pin_pending_epoch(&e1).unwrap();
+        let e2 = v.epoch_build_rename(&x, "laptop").unwrap();
+        v.pin_pending_epoch(&e2).unwrap();
+
+        // Tamper: rewrite the stored history with the chain link broken
+        // (e2 pointing at a made-up predecessor hash). A store-level
+        // write bypasses the acceptance path, exactly what an attacker
+        // with local access would do.
+        let mut hist = crate::epoch::load_history(v.store()).unwrap();
+        assert!(hist.len() >= 2);
+        hist[1].predecessor_hash = [0xEE; 32];
+        v.store()
+            .put_meta(
+                crate::epoch::META_EPOCH_HISTORY,
+                &bincode::serialize(&hist).unwrap(),
+            )
+            .unwrap();
+
+        // Thomas's follow-up: the failure surfaces as the Tampered
+        // state (the integrity screen), not a generic sync error.
+        assert!(
+            matches!(
+                v.flush_pending_epoch_upload(),
+                Err(crate::Error::ControlTampered)
+            ),
+            "a tampered history row must refuse the flush as Tampered"
+        );
+        let chain = rt
+            .block_on(client.epochs_after(cap, 0))
+            .unwrap()
+            .expect("epochs API");
+        assert!(chain.is_empty(), "nothing was uploaded");
+    }
+
+    #[test]
+    fn epochs_all_pages_past_the_first_hundred_and_backfill_sees_the_true_head() {
+        // Thomas's follow-up: a single GET /epochs page is capped at 100
+        // rows server-side, so `rows.last()` on one page is NOT the head
+        // once a bucket holds more. The client pages until a short page
+        // and runs the backfill's fork check against the TRUE head.
+        let server = start_server();
+        let dir = tempfile::tempdir().unwrap();
+        let (v, cap) = synced_vault(&dir, &server);
+        let cap = cap.as_str();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let client = SyncClient::new(&server.url);
+
+        // 101 accepted epochs on the server (two pages).
+        let chain = chain_epochs(&v, cap, 101);
+        rt.block_on(async {
+            for e in &chain {
+                assert!(matches!(
+                    client.put_epoch(cap, e).await.unwrap(),
+                    crate::sync::EpochPutReply::Applied
+                ));
+            }
+        });
+        // The primitive pin: one paged fetch returns all 101 rows.
+        let all = rt
+            .block_on(client.epochs_all(cap, 0))
+            .unwrap()
+            .expect("endpoint exists");
+        assert_eq!(all.len(), 101, "paged fetch collects both pages");
+        assert_eq!(all.last().unwrap().epoch_id, 101);
+
+        // Local state: the same chain accepted (via the pull path), and a
+        // successor pinned for upload.
+        let a = own_pub(&v);
+        for e in &chain {
+            hold(&v, cap, e, &[a]);
+        }
+        let e102 = {
+            let id = v.device_identity().unwrap();
+            let mut e = rvault_proto::DeviceEpoch {
+                epoch_id: 102,
+                predecessor_hash: rvault_proto::device_epoch_hash(cap, chain.last().unwrap()),
+                devices: vec![a],
+                admins: vec![a],
+                labels: vec![sealed_label(a, "a")],
+                flags: 0,
+                op_counter: 102,
+                signer_pub: a,
+                sig: vec![],
+            };
+            e.sig = id
+                .sign(&rvault_proto::epoch_signing_bytes(cap, &e))
+                .to_vec();
+            e
+        };
+        v.pin_pending_epoch(&e102).unwrap();
+
+        // Flush: the fork check runs against the TRUE head (101, in our
+        // history), so the flush proceeds and lands 102 — it must NOT
+        // park a fork against a mid-page row.
+        let result = v.flush_pending_epoch_upload().unwrap();
+        assert!(
+            matches!(result, crate::epoch_flow::EpochFlush::Confirmed { .. }),
+            "expected Confirmed, got {result:?}"
+        );
+        assert!(crate::epoch::load_fork(v.store()).unwrap().is_none());
+        let all = rt
+            .block_on(client.epochs_all(cap, 0))
+            .unwrap()
+            .expect("endpoint exists");
+        assert_eq!(all.len(), 102);
+        assert_eq!(all.last().unwrap().epoch_id, 102);
+    }
+
+    #[test]
+    fn a_remembered_old_server_is_re_probed_once_per_sync() {
+        // Thomas's follow-up: once a 404 set META_EPOCH_ENDPOINT to "0",
+        // nothing would send the client back to the endpoint after the
+        // server is upgraded. The pull probes the endpoint once per sync
+        // while the flag says "0" and flips back on an answer.
+        let server = start_server();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut v, cap) = synced_vault(&dir, &server);
+        let cap = cap.as_str();
+        // Simulate the remembered old-server signal.
+        v.store()
+            .put_meta(crate::sync::META_EPOCH_ENDPOINT, b"0")
+            .unwrap();
+        // A gap exists server-side (genesis we never pulled).
+        let g = chain_epochs(&v, cap, 1).remove(0);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let client = SyncClient::new(&server.url);
+        rt.block_on(async {
+            assert!(matches!(
+                client.put_epoch(cap, &g).await.unwrap(),
+                crate::sync::EpochPutReply::Applied
+            ));
+        });
+        v.sync(&server.url).unwrap();
+        assert_eq!(
+            v.store()
+                .get_meta(crate::sync::META_EPOCH_ENDPOINT)
+                .unwrap()
+                .as_deref(),
+            Some(b"1".as_ref()),
+            "the probe flips the flag back once the endpoint answers"
+        );
+        assert_eq!(
+            crate::epoch::load_current(v.store(), cap)
+                .unwrap()
+                .map(|e| e.epoch_id),
+            Some(1),
+            "and the gap is healed through the endpoint, not the record row"
+        );
+    }
+
+    #[test]
+    fn epochs_all_refuses_an_untrusted_page() {
+        // Thomas's follow-up: the server is untrusted — a page whose ids
+        // are out of order or repeat must be refused, not fed to the
+        // fork check as a made-up head.
+        let dir = tempfile::tempdir().unwrap();
+        let (v, cap) = synced_vault(&dir, &start_server());
+        let cap = cap.as_str();
+        let chain = chain_epochs(&v, cap, 3);
+        let row = |e: &rvault_proto::DeviceEpoch| {
+            format!(
+                r#"{{"epoch_id":{},"blob_hex":"{}"}}"#,
+                e.epoch_id,
+                hex::encode(bincode::serialize(e).unwrap())
+            )
+        };
+        let serve = |body: String| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || loop {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                use std::io::{Read, Write};
+                let mut buf = [0u8; 65536];
+                let Ok(n) = sock.read(&mut buf) else {
+                    continue;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (status, b) = if req.starts_with("GET /v1/bucket/") && req.contains("/epochs") {
+                    ("200 OK", body.clone())
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}
+content-type: application/json
+content-length: {}
+connection: close
+
+{b}",
+                    b.len()
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            });
+            format!("http://127.0.0.1:{port}")
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // Out of order: ids 1,3,2.
+        let shuffled = format!("[{},{},{}]", row(&chain[0]), row(&chain[2]), row(&chain[1]));
+        let client = SyncClient::new(&serve(shuffled));
+        assert!(
+            matches!(
+                rt.block_on(client.epochs_all(cap, 0)),
+                Err(crate::Error::Sync(_))
+            ),
+            "out-of-order ids are refused"
+        );
+        // Repeating ids: 1,1,2.
+        let repeated = format!("[{},{},{}]", row(&chain[0]), row(&chain[0]), row(&chain[1]));
+        let client = SyncClient::new(&serve(repeated));
+        assert!(
+            matches!(
+                rt.block_on(client.epochs_all(cap, 0)),
+                Err(crate::Error::Sync(_))
+            ),
+            "repeating ids are refused"
+        );
+    }
+
+    #[test]
+    fn epochs_all_refuses_a_later_page_that_vanishes() {
+        // Thomas's arm: a 404 on a LATER page is not end-of-data — the
+        // server cut us off mid-chain, and the old `break` fed the fork
+        // check a head the server chose. A full first page followed by
+        // 404 must refuse, never return the truncated list.
+        let dir = tempfile::tempdir().unwrap();
+        let (v, cap) = synced_vault(&dir, &start_server());
+        let cap = cap.as_str();
+        let chain = chain_epochs(&v, cap, 100);
+        let row = |e: &rvault_proto::DeviceEpoch| {
+            format!(
+                r#"{{"epoch_id":{},"blob_hex":"{}"}}"#,
+                e.epoch_id,
+                hex::encode(bincode::serialize(e).unwrap())
+            )
+        };
+        let page = format!("[{}]", chain.iter().map(row).collect::<Vec<_>>().join(","));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut epoch_requests = 0usize;
+            loop {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                use std::io::{Read, Write};
+                let mut buf = [0u8; 65536];
+                let Ok(n) = sock.read(&mut buf) else {
+                    continue;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (status, b) = if req.starts_with("GET /v1/bucket/") && req.contains("/epochs") {
+                    epoch_requests += 1;
+                    if epoch_requests == 1 {
+                        ("200 OK", page.clone())
+                    } else {
+                        ("404 Not Found", "{}".to_string())
+                    }
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}
+content-type: application/json
+content-length: {}
+connection: close
+
+{b}",
+                    b.len()
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+        let client = SyncClient::new(&format!("http://127.0.0.1:{port}"));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let err = rt.block_on(client.epochs_all(cap, 0)).unwrap_err();
+        assert!(
+            matches!(&err, crate::Error::Sync(m) if m.contains("vanished mid-fetch")),
+            "a later-page 404 must refuse, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn an_equal_version_concurrent_edit_keeps_the_losing_edit_as_a_conflict_copy() {
+        // Thomas's fix 1: both devices edit the same login from the same
+        // base offline, producing the SAME version with different bodies.
+        // The second syncer must adopt the winner AND keep its own edit
+        // as a recoverable conflict copy (never silently dropped) — and
+        // the copy is a normal synced item, so it reaches the other
+        // device too (his fix 5).
+        let server = start_server();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut b, _cap) = two_authorized_devices(&server, dir.path());
+        let id = a.add_login(sample_login("GitHub", "hunter2")).unwrap();
+        a.sync(&server.url).unwrap();
+        b.sync(&server.url).unwrap();
+
+        // Both edit offline from base 1 → both hold version 2.
+        a.update_login(&id, sample_login("GitHub", "a-password"))
+            .unwrap();
+        b.update_login(&id, sample_login("GitHub", "b-password"))
+            .unwrap();
+        // B wins the push race.
+        b.sync(&server.url).unwrap();
+        // A: push 409s, the same sync's pull detects base 1 < V_in 2 with
+        // a marker, adopts B's body, and keeps A's edit as a copy.
+        a.sync(&server.url).unwrap();
+
+        match &a.get(&id).unwrap().body {
+            crate::item::ItemBody::Login(l) => {
+                assert_eq!(l.password, "b-password", "the winner is adopted");
+                assert!(l.conflict_of.is_none(), "the winner is not itself a copy");
+            }
+            crate::item::ItemBody::Deleted => panic!("unexpected delete marker"),
+        }
+        let copies: Vec<_> = a
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.id != id)
+            .collect();
+        assert_eq!(copies.len(), 1, "exactly one conflict copy");
+        match &copies[0].body {
+            crate::item::ItemBody::Login(l) => {
+                assert_eq!(l.password, "a-password", "the losing edit survives");
+                assert_eq!(l.conflict_of.as_deref(), Some(id.as_str()));
+                assert!(l.conflicted_at.is_some());
+            }
+            crate::item::ItemBody::Deleted => panic!("the copy is not a delete"),
+        }
+        assert!(
+            a.edit_base(&id).unwrap().is_none(),
+            "the marker is cleared once the conflict is resolved"
+        );
+        // The copy syncs like any item: A's next push carries it, and B
+        // sees it after another round.
+        a.sync(&server.url).unwrap();
+        b.sync(&server.url).unwrap();
+        let b_copies: Vec<_> = b
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.id != id)
+            .collect();
+        assert_eq!(
+            b_copies.len(),
+            1,
+            "the conflict copy syncs to the other device"
+        );
+    }
+
+    /// A test server whose middleware answers every request with 429 +
+    /// `Retry-After: 0` while `limited` is set. The toggle lets a test
+    /// lift the limiter without restarting the server.
+    fn start_toggle_limited_server(
+        limited: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> TestServer {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("server.db");
+        let store = std::sync::Arc::new(SqliteStore::open(&db_path).unwrap());
+        let router = server_app(store.clone(), None, false).layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let limited = limited.clone();
+                async move {
+                    if limited.load(Ordering::SeqCst) {
+                        return axum::http::Response::builder()
+                            .status(axum::http::StatusCode::TOO_MANY_REQUESTS)
+                            .header(axum::http::header::RETRY_AFTER, "0")
+                            .body(axum::body::Body::empty())
+                            .unwrap();
+                    }
+                    next.run(req).await
+                }
+            },
+        ));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let listener =
+            rt.block_on(async { tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap() });
+        let addr = listener.local_addr().unwrap();
+        rt.spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        TestServer {
+            _dir: dir,
+            db_path,
+            url: format!("http://{addr}"),
+            store,
+            _rt: rt,
+        }
+    }
+
+    #[test]
+    fn the_authorized_device_set_is_fetched_once_per_sync() {
+        // gate: pull_records and pull_deltas each fetched the device
+        // list (2 GETs per sync, half the chatter that tripped the
+        // server's burst limit). Pin: one sync with deltas in flight
+        // costs exactly one `GET /devices`.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let device_gets = std::sync::Arc::new(AtomicUsize::new(0));
+        let d2 = device_gets.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("server.db");
+        let store = std::sync::Arc::new(SqliteStore::open(&db_path).unwrap());
+        let router = server_app(store.clone(), None, false).layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let d3 = d2.clone();
+                async move {
+                    if req.method() == axum::http::Method::GET
+                        && req.uri().path().ends_with("/devices")
+                    {
+                        d3.fetch_add(1, Ordering::SeqCst);
+                    }
+                    next.run(req).await
+                }
+            },
+        ));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let listener =
+            rt.block_on(async { tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap() });
+        let addr = listener.local_addr().unwrap();
+        rt.spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let server = TestServer {
+            _dir: dir,
+            db_path,
+            url: format!("http://{addr}"),
+            store,
+            _rt: rt,
+        };
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut a, mut b, _cap) = two_authorized_devices(&server, dir2.path());
+        a.add_login(sample_login("Shop", "pw1")).unwrap();
+        a.sync(&server.url).unwrap();
+        device_gets.store(0, Ordering::SeqCst);
+        b.sync(&server.url).unwrap();
+        assert_eq!(
+            device_gets.load(Ordering::SeqCst),
+            1,
+            "one sync fetches the device list exactly once"
+        );
+    }
+
+    /// Build + sign B's record for `id` exactly as `push_records` would
+    /// (test fixture for planting a removed device's write server-side).
+    fn build_signed_record(v: &Vault, cap: &str, id: &str) -> rvault_proto::Record {
+        let identity = v.device_identity().unwrap();
+        let sealed = v.store().get(id).unwrap().unwrap();
+        let mut rec = rvault_proto::Record {
+            item_id: sealed.id,
+            item_type_tag: item_type_tag(sealed.item_type),
+            version: sealed.version,
+            seal_format: SEAL_V3,
+            key_id: sealed.key_id,
+            nonce: sealed.nonce,
+            ct: sealed.ct,
+            updated_at: 1_725_000_000,
+            device_pub: identity.verifying_key.to_bytes(),
+            sig: Vec::new(),
+            seq: 0,
+        };
+        rec.sig = identity.sign(&record_signing_bytes(cap, &rec)).to_vec();
+        rec
+    }
+
+    /// A + B paired, genesis [A, B] landed and healed on both sides.
+    fn two_devices_post_genesis(
+        server: &TestServer,
+        dir: &std::path::Path,
+    ) -> (Vault, Vault, String) {
+        let (mut a, mut b, cap) = two_authorized_devices(server, dir);
+        let a_pub = own_pub(&a);
+        let b_pub = own_pub(&b);
+        let mut devs = vec![a_pub, b_pub];
+        devs.sort();
+        let g = a
+            .epoch_genesis_build(
+                devs.iter()
+                    .map(|d| (*d, if *d == a_pub { "a".into() } else { "b".into() }))
+                    .collect(),
+                vec![a_pub],
+            )
+            .unwrap();
+        a.pin_pending_epoch(&g).unwrap();
+        a.sync(&server.url).unwrap();
+        b.sync(&server.url).unwrap();
+        assert_eq!(
+            crate::epoch::load_current(b.store(), &cap)
+                .unwrap()
+                .unwrap()
+                .epoch_id,
+            1,
+            "B healed the genesis"
+        );
+        (a, b, cap)
+    }
+
+    #[test]
+    fn a_pre_e5_vaults_revoked_set_survives_the_upgrade() {
+        // Thomas's blocker: an earlier draft of the cutover renamed
+        // META_REVOKED_DEVICES/META_KNOWN_DEVICES on disk, which would
+        // silently read as "nothing revoked" on upgrade. Seed the sets
+        // under the ORIGINAL string keys exactly as a pre-E5 vault wrote
+        // them, then confirm the revoked device's record is still
+        // refused (pre-genesis path: the sets are its only revocation
+        // memory).
+        let server = start_server();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut b, cap) = two_authorized_devices(&server, dir.path());
+        let a_pub = own_pub(&a);
+        let b_pub = own_pub(&b);
+
+        // B writes an item; A pulls it (sanity: B is trusted pre-revoke).
+        let id = b.add_login(sample_login("B item", "v1")).unwrap();
+        b.sync(&server.url).unwrap();
+        a.sync(&server.url).unwrap();
+        assert_eq!(a.get(&id).unwrap().title(), "B item");
+
+        // A revoked B pre-upgrade: the persisted sets as a pre-E5 vault
+        // stored them, under the ORIGINAL on-disk names.
+        {
+            let mut known = std::collections::BTreeSet::new();
+            known.insert(a_pub);
+            known.insert(b_pub);
+            a.store()
+                .put_meta("known_devices", &bincode::serialize(&known).unwrap())
+                .unwrap();
+            let mut revoked = std::collections::BTreeMap::new();
+            revoked.insert(b_pub, 7u64);
+            a.store()
+                .put_meta("revoked_devices", &bincode::serialize(&revoked).unwrap())
+                .unwrap();
+        }
+
+        // After "the upgrade" (this build), a served record from B —
+        // validly signed, higher version — is still refused.
+        b.update_login(&id, sample_login("B item", "v2-evil"))
+            .unwrap();
+        let planted = build_signed_record(&b, &cap, &id);
+        server
+            .store
+            .put_record(&Capability(cap.clone()), &planted)
+            .unwrap();
+        a.sync(&server.url).unwrap();
+        match &a.get(&id).unwrap().body {
+            crate::item::ItemBody::Login(l) => assert_eq!(
+                l.password, "v1",
+                "the persisted revoked set survives the upgrade"
+            ),
+            crate::item::ItemBody::Deleted => panic!("the item was not deleted"),
+        }
+    }
+
+    #[test]
+    fn a_removed_devices_served_record_is_not_applied_post_genesis() {
+        // E5 cutover: with an epoch held, admission is the epoch set
+        // alone — a malicious server serving a removed device's (validly
+        // signed, higher-version) record must get it refused.
+        let server = start_server();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut b, cap) = two_devices_post_genesis(&server, dir.path());
+        let b_pub = own_pub(&b);
+
+        let id = b.add_login(sample_login("B secret", "v1")).unwrap();
+        b.sync(&server.url).unwrap();
+        a.sync(&server.url).unwrap();
+        assert_eq!(a.get(&id).unwrap().title(), "B secret");
+
+        // A removes B (epoch 2) and lands it.
+        let removal = a.epoch_build_removal(&[b_pub]).unwrap();
+        a.pin_pending_epoch(&removal).unwrap();
+        a.sync(&server.url).unwrap();
+
+        // B edits locally (pre-heal); a malicious server plants the
+        // write through the test backdoor, bypassing the write path's
+        // own refusal, to test the CLIENT's admission rule.
+        b.update_login(&id, sample_login("B secret", "v2-evil"))
+            .unwrap();
+        let planted = build_signed_record(&b, &cap, &id);
+        server
+            .store
+            .put_record(&Capability(cap.clone()), &planted)
+            .unwrap();
+
+        a.sync(&server.url).unwrap();
+        let item = a.get(&id).unwrap();
+        match &item.body {
+            crate::item::ItemBody::Login(l) => assert_eq!(
+                l.password, "v1",
+                "the removed device's served record must not be applied"
+            ),
+            crate::item::ItemBody::Deleted => panic!("the item was not deleted"),
+        }
+    }
+
+    #[test]
+    fn a_removed_peers_ratchet_session_is_pruned_post_genesis() {
+        // E5 cutover: `push_deltas` sends record deltas to every session
+        // peer, so a removed device with a lingering session would keep
+        // receiving items. The session must die with the removal.
+        let server = start_server();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut b, _cap) = two_devices_post_genesis(&server, dir.path());
+        let b_pub = own_pub(&b);
+        establish_bidirectional_sessions(&a, &b);
+        assert!(
+            list_session_peers(a.store()).unwrap().contains(&b_pub),
+            "pairing left a live session"
+        );
+
+        let removal = a.epoch_build_removal(&[b_pub]).unwrap();
+        a.pin_pending_epoch(&removal).unwrap();
+        a.sync(&server.url).unwrap();
+
+        assert!(
+            !list_session_peers(a.store()).unwrap().contains(&b_pub),
+            "the removed peer's session is pruned with the epoch set"
+        );
+    }
+
+    #[test]
+    fn a_transient_429_is_retried_after_retry_after_and_the_sync_completes() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let limited = std::sync::Arc::new(AtomicBool::new(true));
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let h2 = hits.clone();
+        // Limiter that switches itself off after the first 429: exactly
+        // one request is limited, its bounded retry must succeed.
+        let server = {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("server.db");
+            let store = std::sync::Arc::new(SqliteStore::open(&db_path).unwrap());
+            let router = server_app(store.clone(), None, false).layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let h3 = h2.clone();
+                    async move {
+                        if h3.fetch_add(1, Ordering::SeqCst) == 0 {
+                            return axum::http::Response::builder()
+                                .status(axum::http::StatusCode::TOO_MANY_REQUESTS)
+                                .header(axum::http::header::RETRY_AFTER, "0")
+                                .body(axum::body::Body::empty())
+                                .unwrap();
+                        }
+                        next.run(req).await
+                    }
+                },
+            ));
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let listener =
+                rt.block_on(async { tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap() });
+            let addr = listener.local_addr().unwrap();
+            rt.spawn(async move {
+                axum::serve(listener, router).await.unwrap();
+            });
+            let _ = &limited;
+            TestServer {
+                _dir: dir,
+                db_path,
+                url: format!("http://{addr}"),
+                store,
+                _rt: rt,
+            }
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = Vault::create(&dir.path().join("v.db"), b"pw").unwrap();
+        v.add_login(sample_login("Shop", "pw1")).unwrap();
+        let report = v.sync(&server.url).unwrap();
+        assert_eq!(report.pushed, 1, "the retried sync completes the push");
+        assert!(
+            hits.load(Ordering::SeqCst) >= 2,
+            "the limited request was actually retried"
+        );
+    }
+
+    #[test]
+    fn a_persistent_429_is_recoverable_and_strands_no_edit_marker() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // Thomas's gate: a 429 mid-sync must end as a recoverable
+        // "try again" — never a generic failure, and never with the
+        // conflict-marker bookkeeping half-applied.
+        let limited = std::sync::Arc::new(AtomicBool::new(false));
+        let server = start_toggle_limited_server(limited.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = Vault::create(&dir.path().join("v.db"), b"pw").unwrap();
+        let id = v.add_login(sample_login("Shop", "pw1")).unwrap();
+        v.sync(&server.url).unwrap();
+
+        v.update_login(&id, sample_login("Shop", "pw2")).unwrap();
+        assert_eq!(v.edit_base(&id).unwrap(), Some(1));
+
+        limited.store(true, Ordering::SeqCst);
+        let err = v.sync(&server.url).unwrap_err();
+        assert!(
+            matches!(err, Error::RateLimited),
+            "a persistent 429 is the distinct recoverable error, got: {err}"
+        );
+        // The failed sync changed no local state: the edit and its
+        // marker are exactly as they were.
+        assert_eq!(v.edit_base(&id).unwrap(), Some(1));
+        assert_eq!(v.get(&id).unwrap().version, 2);
+
+        limited.store(false, Ordering::SeqCst);
+        v.sync(&server.url).unwrap();
+        assert_eq!(
+            v.edit_base(&id).unwrap(),
+            None,
+            "the next sync pushes the edit and clears the marker"
+        );
+        assert_eq!(v.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn two_local_edits_before_a_sync_cannot_overwrite_a_peers_edit() {
+        // Thomas's blocker: A edits twice offline (v2 then v3), B edits
+        // once from the same base and pushes v2. Un-collapsed, A's v3
+        // would be ACCEPTED (3 > 2) and B's edit would vanish with no
+        // conflict copy anywhere. With collapse, A's edits both land at
+        // base+1, B's push wins the server, and A's latest edit survives
+        // as the conflict copy.
+        let server = start_server();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut b, _cap) = two_authorized_devices(&server, dir.path());
+        let id = a.add_login(sample_login("Shop", "v1")).unwrap();
+        a.sync(&server.url).unwrap();
+        b.sync(&server.url).unwrap();
+
+        a.update_login(&id, sample_login("Shop", "a-first"))
+            .unwrap();
+        a.update_login(&id, sample_login("Shop", "a-second"))
+            .unwrap();
+        // The second edit collapsed onto base+1, not base+2.
+        assert_eq!(a.get(&id).unwrap().version, 2);
+        assert_eq!(a.edit_base(&id).unwrap(), Some(1), "the FIRST base is kept");
+        b.update_login(&id, sample_login("Shop", "b-edit")).unwrap();
+        b.sync(&server.url).unwrap();
+        a.sync(&server.url).unwrap();
+
+        // B's edit won the server and was adopted.
+        match &a.get(&id).unwrap().body {
+            crate::item::ItemBody::Login(l) => assert_eq!(l.password, "b-edit"),
+            crate::item::ItemBody::Deleted => panic!("unexpected delete"),
+        }
+        // A's latest edit survives as the conflict copy.
+        let copies: Vec<_> = a
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.id != id)
+            .collect();
+        assert_eq!(copies.len(), 1);
+        match &copies[0].body {
+            crate::item::ItemBody::Login(l) => {
+                assert_eq!(l.password, "a-second", "the LATEST local edit is kept");
+                assert_eq!(l.conflict_of.as_deref(), Some(id.as_str()));
+            }
+            crate::item::ItemBody::Deleted => panic!("the copy is not a delete"),
+        }
+        // And B holds no copy — its edit legitimately won.
+        assert_eq!(b.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_delete_racing_an_edit_keeps_the_edit_as_a_conflict_copy() {
+        // Thomas's fix 4: one device deletes while another has an
+        // unpushed edit — the edit must not vanish.
+        let server = start_server();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut b, _cap) = two_authorized_devices(&server, dir.path());
+        let id = a.add_login(sample_login("Bank", "hunter2")).unwrap();
+        a.sync(&server.url).unwrap();
+        b.sync(&server.url).unwrap();
+
+        a.update_login(&id, sample_login("Bank", "a-edit")).unwrap();
+        b.delete_item(&id).unwrap();
+        b.sync(&server.url).unwrap();
+        a.sync(&server.url).unwrap();
+
+        // The delete is adopted.
+        assert!(
+            matches!(a.get(&id), Err(crate::Error::Deleted(_))),
+            "the delete wins: get reports Deleted"
+        );
+        assert!(a.list().unwrap().iter().all(|i| i.id != id));
+        // And A's edit survives as a conflict copy.
+        let copies: Vec<_> = a
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.id != id)
+            .collect();
+        assert_eq!(copies.len(), 1, "the racing edit is kept as a copy");
+        match &copies[0].body {
+            crate::item::ItemBody::Login(l) => {
+                assert_eq!(l.password, "a-edit");
+                assert_eq!(l.conflict_of.as_deref(), Some(id.as_str()));
+            }
+            crate::item::ItemBody::Deleted => panic!("the copy is not a delete"),
+        }
+        // Deleting an already-deleted item is the distinct error.
+        assert!(matches!(b.delete_item(&id), Err(crate::Error::Deleted(_))));
+        // Resurrection resistance: the marker row is kept as version
+        // memory, so the item stays gone after another sync.
+        a.sync(&server.url).unwrap();
+        b.sync(&server.url).unwrap();
+        assert!(a.list().unwrap().iter().all(|i| i.id != id));
+        assert!(b.list().unwrap().iter().all(|i| i.id != id));
+    }
+
+    #[test]
+    fn a_clean_edit_clears_its_marker_and_propagates() {
+        let server = start_server();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut b, _cap) = two_authorized_devices(&server, dir.path());
+        let id = a.add_login(sample_login("Mail", "old")).unwrap();
+        a.sync(&server.url).unwrap();
+        b.sync(&server.url).unwrap();
+
+        let v2 = a.update_login(&id, sample_login("Mail", "new")).unwrap();
+        assert_eq!(v2, 2);
+        assert_eq!(a.edit_base(&id).unwrap(), Some(1));
+        a.sync(&server.url).unwrap();
+        assert!(
+            a.edit_base(&id).unwrap().is_none(),
+            "a confirmed push clears the marker"
+        );
+        b.sync(&server.url).unwrap();
+        match &b.get(&id).unwrap().body {
+            crate::item::ItemBody::Login(l) => assert_eq!(l.password, "new"),
+            crate::item::ItemBody::Deleted => panic!("unexpected delete"),
+        }
+        assert!(
+            b.list().unwrap().iter().all(|i| i.id == id),
+            "no conflict copy when there is no concurrent edit"
+        );
+    }
+
+    #[test]
+    fn backfill_falls_back_to_records_on_an_old_server() {
+        // Thomas's rule 6d: against a server without the epochs API the
+        // flush uses the legacy record path and remembers not to ask
+        // again. A bare TCP stub answers 404 to everything, the honest
+        // old-server signal.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || loop {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            use std::io::{Read, Write};
+            let mut buf = [0u8; 65536];
+            let Ok(n) = sock.read(&mut buf) else {
+                continue;
+            };
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let (status, body) = if req.starts_with("POST /v1/bucket") {
+                (
+                    "201 Created",
+                    r#"{"cap":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#,
+                )
+            } else if req.starts_with("PUT /v1/bucket/") && req.contains("/records/") {
+                ("200 OK", "{}")
+            } else if req.starts_with("GET /v1/bucket/") && req.contains("/records") {
+                ("200 OK", "[]")
+            } else if req.starts_with("GET /v1/bucket/") && req.contains("/devices") {
+                ("200 OK", "[]")
+            } else {
+                ("404 Not Found", "{}")
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes());
+        });
+        let url = format!("http://127.0.0.1:{port}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = Vault::create(&dir.path().join("w.rvault"), b"pw").unwrap();
+        // A real sync against the stub (pre-E4 API only) writes the
+        // governed meta through the control blob.
+        v.sync(&url).unwrap();
+        let cap = String::from_utf8(
+            v.store()
+                .get_meta(crate::sync::META_SYNC_CAPABILITY)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let cap = cap.as_str();
+        let a = own_pub(&v);
+        let g = {
+            let id = v.device_identity().unwrap();
+            let mut e = rvault_proto::DeviceEpoch {
+                epoch_id: 1,
+                predecessor_hash: [0u8; 32],
+                devices: vec![a],
+                admins: vec![a],
+                labels: vec![sealed_label(a, "phone")],
+                flags: 0,
+                op_counter: 1,
+                signer_pub: a,
+                sig: vec![],
+            };
+            e.sig = id
+                .sign(&rvault_proto::epoch_signing_bytes(cap, &e))
+                .to_vec();
+            e
+        };
+        v.pin_pending_epoch(&g).unwrap();
+        v.store()
+            .put_meta(crate::sync::META_SYNC_SERVER_URL, url.as_bytes())
+            .unwrap();
+        assert_eq!(
+            v.flush_pending_epoch_upload().unwrap(),
+            crate::epoch_flow::EpochFlush::Confirmed
+        );
+        assert_eq!(
+            v.store()
+                .get_meta(crate::sync::META_EPOCH_ENDPOINT)
+                .unwrap()
+                .as_deref(),
+            Some(b"0".as_slice()),
+            "the 404 is remembered: no more endpoint attempts"
+        );
     }
 
     #[test]
@@ -5474,7 +7079,7 @@ mod tests {
             predecessor_hash: [0u8; 32],
             devices: devices.clone(),
             admins: sorted(vec![a, x]),
-            labels: devices.iter().map(|pk| (*pk, "d".to_string())).collect(),
+            labels: devices.iter().map(|pk| sealed_label(*pk, "d")).collect(),
             flags: 0,
             op_counter: 1,
             signer_pub: a,
@@ -5483,6 +7088,17 @@ mod tests {
         g.sig = id
             .sign(&rvault_proto::epoch_signing_bytes(&cap, &g))
             .to_vec();
+        // E4: the server's genesis anchor is its own walk, so x must be
+        // authorized there before the genesis can land.
+        let rt0 = tokio::runtime::Runtime::new().unwrap();
+        let client0 = SyncClient::new(&server.url);
+        rt0.block_on(async {
+            let op = next_device_op_counter(&client0.list_devices(&cap).await.unwrap());
+            client0
+                .add_device(&cap, &signed_entry(&cap, &x_key, &id, op))
+                .await
+                .unwrap();
+        });
         hold(&v, &cap, &g, &[a, x]);
 
         // Our id-2 lands and is CONFIRMED (uploaded) — a fork against an

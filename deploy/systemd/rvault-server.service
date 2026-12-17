@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 [Unit]
 Description=rvault blind sync server
-Documentation=https://github.com/PDG-Global/rvault-core
+Documentation=https://github.com/PDG-Global/rvault
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=60s

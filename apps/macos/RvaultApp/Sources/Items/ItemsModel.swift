@@ -74,4 +74,37 @@ final class ItemsModel {
             errorMessage = "Couldn't copy username."
         }
     }
+
+    /// The full login while the Edit sheet is open; cleared on dismiss.
+    var editing: ItemDetail?
+    /// The row waiting for delete confirmation.
+    var deleting: ItemSummary?
+
+    /// Fetches the full login for the Edit sheet. Held only while the
+    /// sheet is open.
+    func startEditing(id: String) async {
+        do {
+            editing = try await vault.get(id: id)
+            errorMessage = nil
+        } catch {
+            if session.handleVaultChanged(error) { return }
+            errorMessage = "Couldn't open this login for editing."
+        }
+    }
+
+    /// Deletes a login (or a conflict copy). Already deleted on another
+    /// device counts as done.
+    func delete(id: String) async {
+        do {
+            try await vault.deleteItem(id: id)
+            errorMessage = nil
+        } catch let e as RvaultError where e.isDeleted {
+            errorMessage = nil
+        } catch {
+            if session.handleVaultChanged(error) { return }
+            errorMessage = "Couldn't delete this login."
+            return
+        }
+        await reload()
+    }
 }

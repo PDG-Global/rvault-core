@@ -62,6 +62,17 @@ pub struct GenesisCandidate {
 
 /// The outcome of one upload-flush pass ([`Vault::flush_pending_epoch_upload`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
+/// The result of [`Vault::backfill_epoch_chain`] (E4).
+enum Backfill {
+    /// The server head now covers everything before the pending epoch.
+    Done,
+    /// The epochs API is absent; the caller falls back to records.
+    OldServer,
+    /// Stopped at the first refusal or a fork; retry on the next sync.
+    RetryLater(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EpochFlush {
     /// No pending upload.
     NothingPending,
@@ -221,6 +232,22 @@ impl Vault {
         Ok(out)
     }
 
+    /// The display view of any epoch's labels: every entry opens, or
+    /// shows "Unnamed device" — the code next to it is the identity;
+    /// the trust screen is never blocked on a label.
+    pub fn epoch_labels_display(&self, epoch: &DeviceEpoch) -> Result<Vec<([u8; 32], String)>> {
+        let cap = self
+            .store()
+            .get_meta(META_SYNC_CAPABILITY)?
+            .map(|v| String::from_utf8_lossy(&v).into_owned())
+            .ok_or_else(|| Error::Crypto("epoch labels: no sync bucket".into()))?;
+        Ok(crate::epoch_label::labels_display(
+            self.keyring(),
+            &cap,
+            &epoch.labels,
+        ))
+    }
+
     /// Build (but do not yet commit) the genesis epoch from the ceremony's
     /// choices (§5.8): `confirmed` is exactly the devices the user
     /// confirmed, with the label each gets; `admins` is exactly the ticked
@@ -253,7 +280,17 @@ impl Vault {
         devices.sort();
         let mut admins = admins;
         admins.sort();
-        let mut labels = confirmed;
+        let cap = self
+            .store()
+            .get_meta(META_SYNC_CAPABILITY)?
+            .map(|v| String::from_utf8_lossy(&v).into_owned())
+            .ok_or_else(|| Error::Crypto("epoch genesis: no sync bucket".into()))?;
+        let mut labels: Vec<([u8; 32], rvault_proto::SealedLabel)> = confirmed
+            .iter()
+            .map(|(pk, name)| {
+                crate::epoch_label::seal_label(self.keyring(), &cap, pk, name).map(|s| (*pk, s))
+            })
+            .collect::<Result<_>>()?;
         labels.sort_by_key(|(pk, _)| *pk);
         let mut epoch = DeviceEpoch {
             epoch_id: 1,
@@ -305,9 +342,9 @@ impl Vault {
             return Err(Error::Crypto("epoch: rename target is not a device".into()));
         }
         let mut next = self.successor_shell(&cap, &held, own)?;
-        for (pk, name) in &mut next.labels {
+        for (pk, sealed) in &mut next.labels {
             if pk == target {
-                *name = new_label.to_string();
+                *sealed = crate::epoch_label::seal_label(self.keyring(), &cap, target, new_label)?;
             }
         }
         self.finish_build(&cap, next)
@@ -324,7 +361,10 @@ impl Vault {
         let mut next = self.successor_shell(&cap, &held, own)?;
         next.devices.push(*new_pub);
         next.devices.sort();
-        next.labels.push((*new_pub, label.to_string()));
+        next.labels.push((
+            *new_pub,
+            crate::epoch_label::seal_label(self.keyring(), &cap, new_pub, label)?,
+        ));
         next.labels.sort_by_key(|(pk, _)| *pk);
         self.finish_build(&cap, next)
     }
@@ -427,6 +467,99 @@ impl Vault {
         rt.block_on(self.flush_pending_epoch_upload_async(&server_url))
     }
 
+    /// Backfill accepted predecessors the server is missing (E4).
+    /// Returns `Done` when the server head now covers everything before
+    /// `pending` (including when there was nothing to backfill);
+    /// `OldServer` when the epochs API is absent (the caller falls back);
+    /// `RetryLater` when a refusal or fork stops this flush — the next
+    /// sync retries, per Thomas's stop-at-first-refusal rule.
+    async fn backfill_epoch_chain(
+        &self,
+        cap: &str,
+        client: &SyncClient,
+        pending_epoch: &DeviceEpoch,
+    ) -> Result<Backfill> {
+        let Some(server_epochs) = client.epochs_all(cap, 0).await? else {
+            return Ok(Backfill::OldServer);
+        };
+        // Paged fetch: `.last()` here is the server's TRUE head even past
+        // the first 100 rows — a fork check against a mid-page row would
+        // park a head that is actually just older history.
+        let server_head = server_epochs.last().map(|e| e.epoch_id).unwrap_or(0);
+        let chain = crate::epoch::history_chain(self.store())?;
+        if chain.is_empty() {
+            return Ok(Backfill::Done);
+        }
+        // History is local state and is treated as alterable: a row that
+        // fails verification means the integrity screen (Tampered), not a
+        // generic sync error.
+        if let Err(e) = crate::epoch::verify_history(cap, &chain) {
+            tracing::warn!("epoch: history verification failed: {e}");
+            return Err(Error::ControlTampered);
+        }
+        if server_head > 0 {
+            // Fork rule: the server's head must be an entry in our
+            // history (a chain we accepted). A head we never accepted is
+            // a fork — park it, never backfill over it.
+            let Some(head_row) = server_epochs.last() else {
+                return Ok(Backfill::Done);
+            };
+            let head_hash = rvault_proto::device_epoch_hash(cap, head_row);
+            let accepted = chain
+                .iter()
+                .any(|e| rvault_proto::device_epoch_hash(cap, e) == head_hash);
+            if !accepted {
+                let walk = self.walk_trusted_set(client, cap).await?;
+                return match self.park_server_fork(cap, head_row, &walk)? {
+                    crate::epoch::EpochApply::Rejected(why) => Ok(Backfill::RetryLater(format!(
+                        "server head epoch rejected: {why}"
+                    ))),
+                    crate::epoch::EpochApply::Parked | crate::epoch::EpochApply::ForkUnresolved => {
+                        Ok(Backfill::RetryLater(
+                            "server holds an epoch we never accepted; fork parked".into(),
+                        ))
+                    }
+                    other => Ok(Backfill::RetryLater(format!(
+                        "server head not in our history; not parked ({other:?})"
+                    ))),
+                };
+            }
+        }
+        // Upload from head+1 onward, oldest first, stopping at the first
+        // refusal (the next sync retries).
+        for e in chain
+            .iter()
+            .filter(|e| e.epoch_id > server_head && e.epoch_id < pending_epoch.epoch_id)
+        {
+            match client.put_epoch(cap, e).await {
+                Ok(crate::sync::EpochPutReply::Applied) => {}
+                Ok(crate::sync::EpochPutReply::Unsupported) => return Ok(Backfill::OldServer),
+                Ok(crate::sync::EpochPutReply::Conflict(their_head)) => {
+                    // The server's head conflicts with what we hold: a
+                    // genuine competition parks as a fork (§5.4 — also
+                    // behind our held height, where the pull path would
+                    // only call it stale), and nothing more uploads this
+                    // flush.
+                    let walk = self.walk_trusted_set(client, cap).await?;
+                    return match self.park_server_fork(cap, &their_head, &walk)? {
+                        crate::epoch::EpochApply::Rejected(why) => Ok(Backfill::RetryLater(
+                            format!("server head epoch rejected: {why}"),
+                        )),
+                        crate::epoch::EpochApply::Parked
+                        | crate::epoch::EpochApply::ForkUnresolved => Ok(Backfill::RetryLater(
+                            "server holds a competing epoch; fork parked".into(),
+                        )),
+                        _ => Ok(Backfill::RetryLater(
+                            "backfill lost the successor race; retry next sync".into(),
+                        )),
+                    };
+                }
+                Err(e) => return Ok(Backfill::RetryLater(e.to_string())),
+            }
+        }
+        Ok(Backfill::Done)
+    }
+
     pub(crate) async fn flush_pending_epoch_upload_async(
         &self,
         server_url: &str,
@@ -447,8 +580,77 @@ impl Vault {
         let client = SyncClient::new(server_url);
         let identity = self.device_identity()?;
 
+        // Endpoint-first (E4): a server with the epochs API validates
+        // and commits the epoch transactionally. 404 means an OLD server
+        // — and nothing else — so it is the only condition that sends us
+        // down the legacy record path, and we remember it. Once the
+        // epochs API has answered (here or on a gap-heal) we stop
+        // falling back at all.
+        let mut use_endpoint = !self
+            .store()
+            .get_meta(crate::sync::META_EPOCH_ENDPOINT)?
+            .map(|v| v == b"0")
+            .unwrap_or(false);
+        // Backfill (E4, Thomas's rules): the server may be missing
+        // accepted predecessors (pin → crash → a new pending replaced
+        // the unflushed one). Upload from the server's head onward,
+        // oldest first — only when the head IS in our history; otherwise
+        // the server holds a chain we never accepted, which is a fork to
+        // park, not a gap to fill. Every row is re-verified before it is
+        // sent; history is local state and is treated as alterable.
+        if use_endpoint {
+            match self
+                .backfill_epoch_chain(&cap, &client, &pending.epoch)
+                .await
+            {
+                Ok(Backfill::Done) => {}
+                Ok(Backfill::OldServer) => {
+                    let _ = self
+                        .store()
+                        .put_meta(crate::sync::META_EPOCH_ENDPOINT, b"0");
+                    use_endpoint = false;
+                }
+                Ok(Backfill::RetryLater(why)) => return Ok(EpochFlush::RetryLater(why)),
+                Err(e) => return Err(e),
+            }
+        }
         let mut current = pending;
         for attempt in 0..3 {
+            if use_endpoint {
+                match client.put_epoch(&cap, &current.epoch).await {
+                    Ok(crate::sync::EpochPutReply::Applied) => {
+                        let _ = self
+                            .store()
+                            .put_meta(crate::sync::META_EPOCH_ENDPOINT, b"1");
+                        return self.confirm_pending_upload(&cap, &client, &current).await;
+                    }
+                    Ok(crate::sync::EpochPutReply::Unsupported) => {
+                        let _ = self
+                            .store()
+                            .put_meta(crate::sync::META_EPOCH_ENDPOINT, b"0");
+                        use_endpoint = false;
+                        // Fall through to the legacy record path below.
+                    }
+                    Ok(crate::sync::EpochPutReply::Conflict(their_epoch)) => {
+                        // The server's current head arrived with the 409:
+                        // rebase straight from it, no extra fetch.
+                        current = match self
+                            .rebase_pending_upload(&cap, &client, &current, Some(their_epoch))
+                            .await?
+                        {
+                            Some(rebased) => rebased,
+                            None => {
+                                return Ok(EpochFlush::RetryLater(
+                                    "could not adopt the server's newer epoch".into(),
+                                ))
+                            }
+                        };
+                        let _ = attempt;
+                        continue;
+                    }
+                    Err(e) => return Ok(EpochFlush::RetryLater(e.to_string())),
+                }
+            }
             let rec = epoch_record(&cap, &current.epoch, &identity)?;
             match client.put_record(&cap, &rec).await {
                 Ok(true) => {
@@ -458,7 +660,10 @@ impl Vault {
                     // Stale: someone else's epoch landed first. Adopt it
                     // validated normally, then rebuild ours on top — the
                     // pending removals stay excluded the whole time.
-                    current = match self.rebase_pending_upload(&cap, &client, &current).await? {
+                    current = match self
+                        .rebase_pending_upload(&cap, &client, &current, None)
+                        .await?
+                    {
                         Some(rebased) => rebased,
                         None => {
                             return Ok(EpochFlush::RetryLater(
@@ -486,19 +691,28 @@ impl Vault {
         cap: &str,
         client: &SyncClient,
         pending: &PendingUpload,
+        head_from_conflict: Option<DeviceEpoch>,
     ) -> Result<Option<PendingUpload>> {
-        // Find the server's current epoch record.
-        let records = client.list_records(cap, 0).await.unwrap_or_default();
-        let Some(their_rec) = records
-            .iter()
-            .filter(|r| r.item_type_tag == EPOCH_ITEM_TYPE_TAG && r.item_id == EPOCH_ITEM_ID)
-            .max_by_key(|r| r.version)
-        else {
-            return Ok(None);
-        };
-        let their_epoch: DeviceEpoch = match bincode::deserialize(&their_rec.ct) {
-            Ok(e) => e,
-            Err(_) => return Ok(None),
+        // The server's current epoch: the 409 body when the endpoint
+        // answered (E4), else the legacy record row.
+        let their_epoch: DeviceEpoch = match head_from_conflict {
+            Some(e) => e,
+            None => {
+                let records = client.list_records(cap, 0).await.unwrap_or_default();
+                let Some(their_rec) = records
+                    .iter()
+                    .filter(|r| {
+                        r.item_type_tag == EPOCH_ITEM_TYPE_TAG && r.item_id == EPOCH_ITEM_ID
+                    })
+                    .max_by_key(|r| r.version)
+                else {
+                    return Ok(None);
+                };
+                match bincode::deserialize(&their_rec.ct) {
+                    Ok(e) => e,
+                    Err(_) => return Ok(None),
+                }
+            }
         };
         // Adopt theirs through the normal path (validates structure,
         // signature, chain and authority; parks as a fork if it truly
@@ -541,37 +755,21 @@ impl Vault {
         Ok(Some(updated))
     }
 
-    /// The upload confirmed: clear the pending record, audit, and
-    /// dual-write tombstones for the removed devices while the window is
-    /// open (§5.9 — an epoch carrying the marker flag ends the window and
-    /// dual-writes nothing).
+    /// The upload confirmed: clear the pending record and audit. The §5.9
+    /// tombstone dual-write is GONE (E5 cutover, the maintainer's decision —
+    /// the fleet is all-current, so no pre-epoch client exists to prune
+    /// on it, and the server refuses 0xFF writes post-genesis): the epoch
+    /// is the only device-state mechanism. The marker-epoch flow
+    /// ([`Vault::epoch_build_end_dual_write`]) stays as the spec'd path
+    /// should a field fleet ever need a gentler transition.
     async fn confirm_pending_upload(
         &self,
         cap: &str,
         client: &SyncClient,
         pending: &PendingUpload,
     ) -> Result<EpochFlush> {
+        let _ = (cap, client, pending);
         self.store().delete_meta(META_EPOCH_UPLOAD_PENDING)?;
-        if !pending.removals.is_empty() && pending.epoch.flags & EPOCH_FLAG_ENDS_DUAL_WRITE == 0 {
-            let identity = self.device_identity()?;
-            for target in &pending.removals {
-                match crate::tombstone::build_tombstone_record(
-                    cap,
-                    &identity,
-                    target,
-                    pending.epoch.op_counter,
-                ) {
-                    Ok(rec) => {
-                        // Best-effort, mirroring the pre-epoch revoke flow:
-                        // a transient failure is written on a later sync,
-                        // and the epoch is the authoritative mechanism
-                        // post-cutover anyway.
-                        let _ = client.put_record(cap, &rec).await;
-                    }
-                    Err(_) => tracing::warn!("epoch: dual-write tombstone build failed"),
-                }
-            }
-        }
         Ok(EpochFlush::Confirmed)
     }
 
@@ -622,11 +820,21 @@ impl Vault {
         Ok((cap, held, own))
     }
 
+    /// R6 (Thomas's review): refuse a pairing INVITE early when this
+    /// device could never complete the ceremony — post-genesis, pairing
+    /// adds a device via an epoch, and adds are admin-only. Better learned
+    /// at `pair invite` than at `pair approve`.
+    pub(crate) fn epoch_require_admin_for_pairing(&self) -> Result<()> {
+        if self.epoch_effective_trusted()?.is_some() {
+            let (_cap, held, own) = self.held_and_own()?;
+            self.require_admin(&held, own, "pair new devices")?;
+        }
+        Ok(())
+    }
+
     fn require_admin(&self, held: &DeviceEpoch, own: [u8; 32], what: &str) -> Result<()> {
         if !held.admins.contains(&own) {
-            return Err(Error::Crypto(format!(
-                "epoch: only an admin may {what} (§5.5)"
-            )));
+            return Err(Error::NotAdmin(what.to_string()));
         }
         Ok(())
     }

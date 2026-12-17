@@ -19,7 +19,7 @@ pub use ratchet::{
     ratchet_state_from_bytes, ratchet_state_to_bytes, DoubleRatchet, MessageHeader, RatchetMessage,
     RatchetMessageRef, RatchetState,
 };
-pub use x3dh::{X3DHPublicBundle, X3DHResponder};
+pub use x3dh::{X3DHInitiator, X3DHPublicBundle, X3DHResponder};
 
 /// Ed25519 identity key pair
 ///

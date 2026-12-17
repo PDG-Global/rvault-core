@@ -24,6 +24,11 @@ public struct ChangePasswordView: View {
     }
 
     public var body: some View {
+        #if os(iOS)
+        iOSBody
+            .onAppear { model.backoff.start() }
+            .onDisappear { model.clearFields(); model.backoff.stop() }
+        #else
         VStack(alignment: .leading, spacing: 12) {
             Text("Change Master Password").font(.headline)
             switch model.phase {
@@ -35,7 +40,113 @@ public struct ChangePasswordView: View {
         .padding()
         .onAppear { model.backoff.start() }
         .onDisappear { model.clearFields(); model.backoff.stop() }
+        #endif
     }
+
+    #if os(iOS)
+    // MARK: - iOS: a grouped form, Cancel in the bar, the action as one
+    // prominent button. Same fields and wording as the Mac sheet.
+
+    private var iOSBody: some View {
+        Form {
+            switch model.phase {
+            case .form, .working:
+                Section {
+                    SecureField("Current password", text: $model.current)
+                        .accessibilityLabel("Current password")
+                        .disabled(model.backoff.isWaiting || isWorking)
+                } header: {
+                    Text("Current Password")
+                } footer: {
+                    FormErrorText(message: model.backoff.message ?? model.currentError)
+                }
+                Section {
+                    SecureField("New password", text: $model.newPassword)
+                        .accessibilityLabel("New password")
+                    SecureField("Confirm new password", text: $model.confirm)
+                        .accessibilityLabel("Confirm new password")
+                        .onSubmit { submit() }
+                } header: {
+                    Text("New Password")
+                } footer: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        FormErrorText(message: model.newError)
+                        FormErrorText(message: model.confirmError)
+                        Text("This changes the password on this device only. Your other devices keep their own passwords.")
+                    }
+                }
+                .disabled(isWorking)
+                Section {
+                    Button { submit() } label: {
+                        HStack(spacing: 8) {
+                            if isWorking { ProgressView().tint(.white) }
+                            Text(isWorking ? "Changing password…" : "Change Password")
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 34)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .disabled(!model.canSubmit || isWorking)
+                }
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+
+            case .done(let turnedOff):
+                Section {
+                    Label {
+                        Text("Master password changed.")
+                    } icon: {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                    }
+                    if turnedOff {
+                        Text(UnlockCopy.biometricTurnedOff(biometryName))
+                    }
+                } footer: {
+                    Text("Older backups of this iPhone (in iCloud or on a computer) still open with the old password.")
+                }
+                Section {
+                    if showCompromise {
+                        Text("Also rotate your vault key in Devices so anything they copied before can't read new items.")
+                        Button("Go to Devices") { onGoToDevices() }
+                    } else {
+                        Button("Changing it because someone may know the old one?") { showCompromise = true }
+                    }
+                }
+                Section {
+                    Button { onClose() } label: {
+                        Text("Done").frame(maxWidth: .infinity, minHeight: 34)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                }
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle("Change Master Password")
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(true)
+        .toolbar {
+            if !isDone {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel", role: .cancel) { onClose() }
+                        .disabled(isWorking)
+                }
+            }
+        }
+    }
+
+    private var isDone: Bool {
+        if case .done = model.phase { return true }
+        return false
+    }
+
+    private var isWorking: Bool {
+        if case .working = model.phase { return true }
+        return false
+    }
+    #endif
 
     private var form: some View {
         VStack(alignment: .leading, spacing: 8) {

@@ -39,21 +39,64 @@ struct ItemListView: View {
     @ViewBuilder
     private var sidebarContent: some View {
         Group {
-            if model.filtered.isEmpty {
-                ContentUnavailableView(
-                    model.items.isEmpty ? "No items yet." : "No matches.",
-                    systemImage: "key.fill"
-                )
+            if model.items.isEmpty {
+                ContentUnavailableView {
+                    Label("No Passwords Yet", systemImage: "key.fill")
+                } description: {
+                    Text("Add your first login. rvault keeps it encrypted and fills it in for you.")
+                } actions: {
+                    Button("Add Login") {
+                        session.touch()
+                        showingAddLogin = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            } else if model.filtered.isEmpty {
+                ContentUnavailableView.search(text: model.search)
             } else {
                 List(model.filtered, selection: $selection) { item in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(item.title)
-                            .lineLimit(1)
-                        if !item.username.isEmpty {
-                            Text(item.username)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                    HStack(spacing: 12) {
+                        MonogramTile(title: item.title, url: item.url)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.title)
                                 .lineLimit(1)
+                            if item.isConflictCopy {
+                                Label("Conflict", systemImage: "arrow.triangle.branch")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.orange)
+                            }
+                            if !item.username.isEmpty {
+                                Text(item.username)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                    .swipeActions(edge: .leading) {
+                        Button {
+                            session.touch()
+                            Task { await model.copyPassword(id: item.id) }
+                        } label: {
+                            Label("Copy Password", systemImage: "key.fill")
+                        }
+                        .tint(.accentColor)
+                    }
+                    .contextMenu {
+                        if !item.username.isEmpty {
+                            Button {
+                                session.touch()
+                                Task { await model.copyUsername(id: item.id) }
+                            } label: {
+                                Label("Copy Username", systemImage: "person")
+                            }
+                        }
+                        Button {
+                            session.touch()
+                            Task { await model.copyPassword(id: item.id) }
+                        } label: {
+                            Label("Copy Password", systemImage: "key")
                         }
                     }
                 }
@@ -74,8 +117,13 @@ struct ItemListView: View {
                 }
                 .accessibilityLabel("Add Login")
             }
-            ToolbarItem(placement: .cancellationAction) {
-                Button("Lock") { Task { await session.lock() } }
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    Task { await session.lock() }
+                } label: {
+                    Image(systemName: "lock")
+                }
+                .accessibilityLabel("Lock")
             }
             ToolbarItem(placement: .secondaryAction) {
                 Menu {
@@ -110,7 +158,13 @@ struct ItemListView: View {
             InviteView(vault: vault, session: session)
         }
         .sheet(isPresented: $showingDevices) {
-            DevicesView(vault: vault, session: session)
+            DevicesView(vault: vault, session: session, onSetUpSync: {
+                showingDevices = false
+                Task {
+                    try? await Task.sleep(for: .milliseconds(400))
+                    showingSettings = true
+                }
+            })
         }
         .sheet(isPresented: $showingSettings) {
             SettingsView(vault: vault, session: session, onGoToDevices: {
@@ -126,8 +180,8 @@ struct ItemListView: View {
 
     @ViewBuilder
     private var detailContent: some View {
-        if let selection, let item = model.items.first(where: { $0.id == selection }) {
-            ItemDetailView(item: item, vault: vault, model: model, session: session)
+        if let selected = selection, let item = model.items.first(where: { $0.id == selected }) {
+            ItemDetailView(item: item, vault: vault, model: model, session: session, onDeleted: { selection = nil })
                 .id(item.id)
         } else {
             Text("Select an item to view its details.")

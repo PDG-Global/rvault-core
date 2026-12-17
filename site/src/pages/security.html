@@ -1,0 +1,41 @@
+<!-- title: Security: what rvault protects, and what it doesn't -->
+<section class="phead"><div class="wrap"><span class="label">security</span><h1>What rvault protects,<br>and what it doesn't.</h1><p class="lead">This page follows our threat model, which describes the system as built, not as planned. When the code changes, both change with it.</p></div></section>
+
+<section class="sec" id="gaps" style="padding-bottom:0"><div class="wrap"><div class="note lt"><span style="color:var(--warn);font-weight:700">!</span><span><b>rvault is not yet recommended as your only password manager.</b> Keep another copy of your passwords until the open items below are closed.</span></div></div></section>
+
+<section class="sec"><div class="wrap">
+  <span class="label">the server</span><h2>Ciphertext, plus some metadata.</h2>
+  <p class="intro">Your sync server stores sealed item blobs, random item ids, version counters, timestamps, device public keys and signatures. It has no key that could decrypt them.</p>
+  <ul class="cards">
+    <li><span class="n">it sees</span><h3>Counts, ids and times</h3><p>How many items a vault holds, each item's random id, type and version, when it last changed, and how often your devices sync.</p></li>
+    <li><span class="n">it sees</span><h3>Devices and addresses</h3><p>Which device public keys are authorised and how many there are, and the network address each device connects from.</p></li>
+    <li style="border-top-color:var(--warn)"><span class="n" style="color:var(--warn-dk)">it never sees</span><h3>Anything inside an item</h3><p>Titles, usernames, passwords, URLs, notes or TOTP secrets, and never your master password, your vault key or the pairing codes.</p></li>
+  </ul>
+</div></section>
+
+<section class="sec alt"><div class="wrap">
+  <span class="label">building blocks</span><h2>What each piece does.</h2>
+  <table>
+    <tr><th>Piece</th><th>What we use</th><th>What it protects</th></tr>
+    <tr><td>Item encryption</td><td class="mono">ChaCha20-Poly1305</td><td>Each item, sealed under the vault key before it leaves the device</td></tr>
+    <tr><td>Unlock</td><td class="mono">Argon2id · 64 MiB</td><td>Turns your master password into the key that wraps this device's copy of the vault key</td></tr>
+    <tr><td>Device identity</td><td class="mono">Ed25519</td><td>Signs every write, so the server can't forge records or add devices</td></tr>
+    <tr><td>Pairing</td><td class="mono">X3DH · four-word check</td><td>Moves the vault key to a new device; both screens must show the same four words</td></tr>
+    <tr><td>Biometric unlock</td><td class="mono">Keychain random secret</td><td>Face ID and Touch ID unlock with a random secret, never your master password</td></tr>
+    <tr><td>Transport</td><td class="mono">TLS, built in or via your proxy</td><td>The connection between your devices and your server</td></tr>
+  </table>
+</div></section>
+
+<section class="sec"><div class="wrap">
+  <span class="label">hardening</span><h2>Item by item, in the open.</h2>
+  <div class="track">
+    <div class="done"><i></i><h3>Done</h3><ul><li>Encrypted export and password change</li><li>Tamper detection for vault settings</li><li>Biometric unlock never stores the password</li><li>Pairing with a four-word check</li></ul></div>
+    <div class="next"><i></i><h3>Partial</h3><ul><li>Signed device lists</li></ul></div>
+    <div class="later"><i></i><h3>Accepted for now</h3><ul><li>A removed device can write until its removal reaches the server</li><li>A server can hold back the newest data from a brand-new device</li></ul></div>
+  </div>
+</div></section>
+
+<section class="sec alt"><div class="wrap two">
+  <div><span class="label" style="color:var(--warn-dk)">no recovery</span><h2>Nobody can let you back in.</h2></div>
+  <div><p style="font-size:17px;line-height:28px;color:var(--ink-2)">There is no server-side or vendor-side recovery. If you lose your master password and have no other unlocked device and no export, the vault is gone.</p><p style="font-size:17px;line-height:28px;color:var(--muted);margin-top:16px">Found a problem? Report it privately as described in SECURITY.md in the source repository.</p></div>
+</div></section>

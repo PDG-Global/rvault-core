@@ -1,5 +1,10 @@
 # rvault — Multi-Device Sync + X3DH Pairing + Double-Ratchet Stream (sub-project CD) — Design Spec
 
+> **Superseded.** The shipped pairing ceremony (R6) uses a four-word
+> SAS, the pairbox and tombstone burns — see THREAT.md and
+> crates/rvault-core/src/pair.rs. This spec describes the pre-R6 flow
+> and is kept for history.
+
 > Public protocol specification, imported 2026-11-26 from the rvault design
 > archive. Section numbering and content are as originally written; file names
 > of referenced specs have been updated to this repository's `docs/specs/`

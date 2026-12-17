@@ -37,11 +37,19 @@ pub struct RvaultVault(Vault);
 /// [`rvault_pair_invite_state_free`].
 pub struct RvaultPairInviteState(PairingInviteState);
 
+/// Opaque device-B join handle, live between [`rvault_pair_poll_join`] (A's
+/// side) and [`rvault_pair_approve`]. Carries only B's public join values
+/// (no secrets). Free with [`rvault_pair_join_free`].
+pub struct RvaultPairJoin(#[allow(dead_code)] rvault_core::pair::PairingJoin);
+
 /// Opaque device-B pairing state handle, live between [`rvault_pair_join`] and
 /// [`rvault_pair_finish`]. Newtype over `PairingJoinState` (holds B's identity
-/// key + the X3DH shared secret, which zeroize on drop). Freed with
-/// [`rvault_pair_join_state_free`] — but note [`rvault_pair_finish`] CONSUMES
-/// this handle, so it must NOT be freed after a successful finish.
+/// key + the X3DH shared secret, which zeroize on drop). R6 (Victoria's
+/// WAITING semantics): [`rvault_pair_finish`] BORROWS this handle and never
+/// consumes it — a WAITING result keeps it valid for the retry, and after a
+/// successful finish the caller frees it with [`rvault_pair_join_state_free`].
+/// [`rvault_pair_cancel_join`] is safe any time before the free (a no-op
+/// after success).
 pub struct RvaultPairJoinState(PairingJoinState);
 
 /// Turn an owned `Box<Vault>` into an opaque handle written to `*out`.
@@ -400,6 +408,70 @@ pub unsafe extern "C" fn rvault_add_login(
     })
 }
 
+/// Update a login in place (same id, version + 1). `login_json` is the same
+/// shape as `rvault_add_login`; every field is replaced — a missing or null
+/// `totp`/`url`/`notes` CLEARS the field. A concurrent edit on another
+/// device is detected on the next sync and kept as a recoverable conflict
+/// copy; nothing is silently dropped. Returns 0 on success, or a negative
+/// `RVAULT_ERR_*` (`RVAULT_ERR_CONTROL_TAMPERED` in the integrity state,
+/// `RVAULT_ERR_DELETED` for an already-deleted item).
+///
+/// # Safety
+/// `v` a live handle; `id` and `login_json` NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn rvault_update_login(
+    v: *mut RvaultVault,
+    id: *const c_char,
+    login_json: *const c_char,
+) -> i32 {
+    catch_boundary(|| {
+        let v = match borrow(v) {
+            Some(v) => v,
+            None => return RVAULT_ERR_NULL_ARG,
+        };
+        let id = match cstr(id) {
+            CStrArg::Ok(s) => s,
+            CStrArg::Null => return RVAULT_ERR_NULL_ARG,
+            CStrArg::NotUtf8 => return RVAULT_ERR_UTF8,
+        };
+        let json = match cstr(login_json) {
+            CStrArg::Ok(s) => s,
+            CStrArg::Null => return RVAULT_ERR_NULL_ARG,
+            CStrArg::NotUtf8 => return RVAULT_ERR_UTF8,
+        };
+        match ffi_core::update_login_json(v, id, json) {
+            Ok(()) => 0,
+            Err(e) => fail(&e),
+        }
+    })
+}
+
+/// Delete an item: a sealed delete marker at version + 1 that syncs like
+/// any record — peers converge on the delete and a stale record can never
+/// resurrect the item. Returns 0 on success, or a negative `RVAULT_ERR_*`
+/// (`RVAULT_ERR_DELETED` when the item was already deleted).
+///
+/// # Safety
+/// `v` a live handle; `id` a NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn rvault_delete_item(v: *mut RvaultVault, id: *const c_char) -> i32 {
+    catch_boundary(|| {
+        let v = match borrow(v) {
+            Some(v) => v,
+            None => return RVAULT_ERR_NULL_ARG,
+        };
+        let id = match cstr(id) {
+            CStrArg::Ok(s) => s,
+            CStrArg::Null => return RVAULT_ERR_NULL_ARG,
+            CStrArg::NotUtf8 => return RVAULT_ERR_UTF8,
+        };
+        match ffi_core::delete_item(v, id) {
+            Ok(()) => 0,
+            Err(e) => fail(&e),
+        }
+    })
+}
+
 /// Fetch one item by `id` as a full JSON object (incl. secrets), written to
 /// `*out_json` (caller frees with `rvault_string_free`).
 ///
@@ -432,7 +504,7 @@ pub unsafe extern "C" fn rvault_get(
 /// `Tampered`. The apps read this at unlock so the "vault changed outside
 /// rvault" screen can appear immediately, not only after a refused sync;
 /// any `-15` from an operation carries the same meaning. A `Tampered`
-/// vault is read and export only (rvault-core #22/#23).
+/// vault is read and export only (rvault-core).
 ///
 /// # Safety
 /// `v` a live handle.
@@ -641,70 +713,94 @@ pub unsafe extern "C" fn rvault_pair_invite(
     })
 }
 
-/// Device A: compute A's SAS for B's returned join code (`code2`), written to
-/// `*out_sas` (caller frees with `rvault_string_free`). Borrows `st`. The SAS
-/// is the pairing integrity check — the caller must display it for the user to
-/// compare against B's before approving.
+/// Device A: poll ONCE for B's join (R6 — the join arrives through the
+/// pairbox, not as a typed code2). While B hasn't joined yet, returns
+/// [`RVAULT_ERR_PAIRING_WAITING`] (the app polls on a timer). On success
+/// writes A's four SAS words (space-joined) to `*out_sas` (caller frees
+/// with `rvault_string_free`) and an owned join handle to `*out_join` for
+/// [`rvault_pair_approve`]. Borrows `st`.
 ///
 /// # Safety
-/// `v` a live handle; `st` a live invite-state handle; `code2` a NUL-terminated
-/// C string; `out_sas` writable.
+/// `v` a live handle; `st` a live invite-state handle; `out_sas` and
+/// `out_join` writable.
 #[no_mangle]
-pub unsafe extern "C" fn rvault_pair_sas(
+pub unsafe extern "C" fn rvault_pair_poll_join(
     v: *mut RvaultVault,
     st: *mut RvaultPairInviteState,
-    code2: *const c_char,
     out_sas: *mut *mut c_char,
+    out_join: *mut *mut RvaultPairJoin,
 ) -> i32 {
     catch_boundary(|| {
         let v = match borrow(v) {
             Some(v) => v,
             None => return RVAULT_ERR_NULL_ARG,
         };
-        let st = match st.as_ref() {
-            Some(s) => &s.0,
+        let st = match st.as_mut() {
+            Some(s) => &mut s.0,
             None => return RVAULT_ERR_NULL_ARG,
         };
-        let code2 = match cstr(code2) {
-            CStrArg::Ok(s) => s,
-            CStrArg::Null => return RVAULT_ERR_NULL_ARG,
-            CStrArg::NotUtf8 => return RVAULT_ERR_UTF8,
-        };
-        match ffi_core::pair_sas(v, st, code2) {
-            Ok(sas) => out_string(sas, out_sas),
+        if out_join.is_null() {
+            return RVAULT_ERR_NULL_ARG;
+        }
+        match ffi_core::pair_poll_join(v, st) {
+            Ok(Some((join, words))) => {
+                let rc = out_string(words, out_sas);
+                if rc != RVAULT_OK {
+                    return rc;
+                }
+                *out_join = Box::into_raw(Box::new(RvaultPairJoin(join)));
+                RVAULT_OK
+            }
+            Ok(None) => RVAULT_ERR_PAIRING_WAITING,
             Err(e) => fail(&e),
         }
     })
 }
 
-/// Device A: commit the pairing — authorize B into the bucket and deposit the
-/// X3DH-encrypted vault key (hits the server internally). Borrows `st`. Only
-/// call after the user confirmed A's and B's SAS match.
+/// Free a device-B join handle. A null pointer is a no-op.
 ///
 /// # Safety
-/// `v` a live handle; `st` a live invite-state handle; `code2` a NUL-terminated
-/// C string.
+/// `j` must be null or a join handle previously returned by
+/// [`rvault_pair_poll_join`] and not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn rvault_pair_join_free(j: *mut RvaultPairJoin) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !j.is_null() {
+            drop(Box::from_raw(j));
+        }
+    }));
+}
+
+/// Device A: commit the pairing — requires B's signed match confirmation
+/// (returns [`RVAULT_ERR_PAIRING_WAITING`] until B taps Match; the app
+/// re-polls), then authorizes B (device-chain op pre-genesis, epoch
+/// post-genesis) and deposits the X3DH-encrypted vault key + capability
+/// into the pairbox. Borrows `st` and `j`. Only call after the user
+/// confirmed A's and B's words match.
+///
+/// # Safety
+/// `v` a live handle; `st` a live invite-state handle; `j` a live join
+/// handle from [`rvault_pair_poll_join`].
 #[no_mangle]
 pub unsafe extern "C" fn rvault_pair_approve(
     v: *mut RvaultVault,
     st: *mut RvaultPairInviteState,
-    code2: *const c_char,
+    j: *mut RvaultPairJoin,
 ) -> i32 {
     catch_boundary(|| {
         let v = match borrow(v) {
             Some(v) => v,
             None => return RVAULT_ERR_NULL_ARG,
         };
-        let st = match st.as_ref() {
-            Some(s) => &s.0,
+        let st = match st.as_mut() {
+            Some(s) => &mut s.0,
             None => return RVAULT_ERR_NULL_ARG,
         };
-        let code2 = match cstr(code2) {
-            CStrArg::Ok(s) => s,
-            CStrArg::Null => return RVAULT_ERR_NULL_ARG,
-            CStrArg::NotUtf8 => return RVAULT_ERR_UTF8,
+        let j = match j.as_ref() {
+            Some(j) => &j.0,
+            None => return RVAULT_ERR_NULL_ARG,
         };
-        match ffi_core::pair_approve(v, st, code2) {
+        match ffi_core::pair_approve(v, st, j) {
             Ok(()) => RVAULT_OK,
             Err(e) => fail(&e),
         }
@@ -725,11 +821,41 @@ pub unsafe extern "C" fn rvault_pair_invite_state_free(st: *mut RvaultPairInvite
     }));
 }
 
-/// Device B: join a pairing invite (`code1`). On success writes the base32
-/// join code (`code2`) to `*out_code2`, B's 6-digit SAS to `*out_sas` (both C
-/// strings freed with `rvault_string_free`), and an owned join-state handle to
-/// `*out_state`. No vault exists yet. The join-state handle is later CONSUMED
-/// by `rvault_pair_finish`.
+/// Device A: burn the ceremony — Don't match, a closed sheet, or the app
+/// backgrounding mid-ceremony (R6 review, Victoria's screen rules). The
+/// delete tombstones the code server-side; idempotent; a no-op once the
+/// deposit was committed. Best effort: a burn that can't reach the server
+/// is still burned locally (the TTL sweeps the rest).
+#[no_mangle]
+pub unsafe extern "C" fn rvault_pair_cancel_invite(
+    v: *mut RvaultVault,
+    st: *mut RvaultPairInviteState,
+) -> i32 {
+    catch_boundary(|| {
+        let v = match borrow(v) {
+            Some(v) => v,
+            None => return RVAULT_ERR_NULL_ARG,
+        };
+        let st = match st.as_mut() {
+            Some(s) => &mut s.0,
+            None => return RVAULT_ERR_NULL_ARG,
+        };
+        match ffi_core::pair_cancel_invite(v, st) {
+            Ok(()) => RVAULT_OK,
+            Err(e) => fail(&e),
+        }
+    })
+}
+
+/// Device B: join a pairing invite (`code1`). On success writes the four
+/// SAS words to `*out_sas` (a C string freed with `rvault_string_free`) and
+/// an owned join-state handle to `*out_state`. No vault exists yet. R6
+/// (Victoria's screens): there is NO code2 — the four words are the whole
+/// human verification; the screen shows them with Match / Don't match
+/// only. The state handle is NOT consumed by `rvault_pair_finish` (a
+/// WAITING result keeps it valid for the retry); it is freed with
+/// `rvault_pair_join_state_free` after a successful finish, or passed to
+/// `rvault_pair_cancel_join` to burn the ceremony.
 ///
 /// # Safety
 /// `code1` a NUL-terminated C string; `out_code2`, `out_sas` writable
@@ -737,12 +863,11 @@ pub unsafe extern "C" fn rvault_pair_invite_state_free(st: *mut RvaultPairInvite
 #[no_mangle]
 pub unsafe extern "C" fn rvault_pair_join(
     code1: *const c_char,
-    out_code2: *mut *mut c_char,
     out_sas: *mut *mut c_char,
     out_state: *mut *mut RvaultPairJoinState,
 ) -> i32 {
     catch_boundary(|| {
-        if out_code2.is_null() || out_sas.is_null() || out_state.is_null() {
+        if out_sas.is_null() || out_state.is_null() {
             return RVAULT_ERR_NULL_ARG;
         }
         let code1 = match cstr(code1) {
@@ -751,18 +876,33 @@ pub unsafe extern "C" fn rvault_pair_join(
             CStrArg::NotUtf8 => return RVAULT_ERR_UTF8,
         };
         match ffi_core::pair_join(code1) {
-            Ok((code2, sas, state)) => {
-                let rc = out_string(code2, out_code2);
-                if rc != RVAULT_OK {
-                    return rc;
-                }
-                let rc = out_string(sas, out_sas);
+            Ok((state, words)) => {
+                let rc = out_string(words, out_sas);
                 if rc != RVAULT_OK {
                     return rc;
                 }
                 *out_state = Box::into_raw(Box::new(RvaultPairJoinState(state)));
                 RVAULT_OK
             }
+            Err(e) => fail(&e),
+        }
+    })
+}
+
+/// Device B: the Match tap — signs and posts the match confirmation
+/// (R6: A refuses to deposit until this verifies). Borrows `st`.
+///
+/// # Safety
+/// `st` a live join-state handle.
+#[no_mangle]
+pub unsafe extern "C" fn rvault_pair_confirm_match(st: *mut RvaultPairJoinState) -> i32 {
+    catch_boundary(|| {
+        let st = match st.as_ref() {
+            Some(s) => &s.0,
+            None => return RVAULT_ERR_NULL_ARG,
+        };
+        match ffi_core::pair_confirm_match(st) {
+            Ok(()) => RVAULT_OK,
             Err(e) => fail(&e),
         }
     })
@@ -788,22 +928,21 @@ pub unsafe extern "C" fn rvault_pair_join_sas(
     })
 }
 
-/// Device B: finish the pairing. **CONSUMES the join-state handle `st`** —
-/// moves the inner state by value into core, which creates the vault at `path`
-/// (wrapped under the master password `(pw, pw_len)`) and bootstrap-syncs. On
-/// `RVAULT_OK`, writes an owned vault handle to `*out_vault` and a sync note to
+/// Device B: finish the pairing — creates the vault at `path` (wrapped under
+/// the master password `(pw, pw_len)`) and bootstrap-syncs. On `RVAULT_OK`,
+/// writes an owned vault handle to `*out_vault` and a sync note to
 /// `*out_sync_note` (`""` if the bootstrap sync succeeded, else the non-fatal
 /// sync error string — pairing still succeeded).
 ///
-/// ## Ownership of `st` (partitioned precisely by return value)
-/// Every argument is validated BEFORE `st` is touched, so the handle is left
-/// OWNED BY THE CALLER (who MUST free it with `rvault_pair_join_state_free`)
-/// ONLY when this function returns `RVAULT_ERR_NULL_ARG` or `RVAULT_ERR_UTF8`
-/// (validation failed before the state was consumed). For EVERY OTHER return
-/// value — including `RVAULT_OK`, `RVAULT_ERR_PANIC`, and all core error codes
-/// (`RVAULT_ERR_SYNC`, `RVAULT_ERR_CRYPTO`, ...) — the state handle HAS BEEN
-/// CONSUMED (moved into core and freed) and MUST NOT be freed again; doing so
-/// is a double-free of the box holding the X3DH shared secret.
+/// ## Ownership of `st` (R6 — the borrowing contract, Victoria's WAITING
+/// semantics)
+/// The join-state handle is BORROWED, never consumed. On
+/// `RVAULT_ERR_PAIRING_WAITING` (A has not deposited yet) the state stays
+/// valid and this function MUST be re-called on a timer. On `RVAULT_OK` the
+/// ceremony is complete: the caller frees the handle with
+/// `rvault_pair_join_state_free`. On every other return the handle likewise
+/// stays owned by the caller. `rvault_pair_cancel_join` is safe any time
+/// before the free — after a successful finish it is a no-op.
 ///
 /// # Safety
 /// `path` a NUL-terminated C string; `pw` points to `pw_len` readable bytes;
@@ -835,11 +974,18 @@ pub unsafe extern "C" fn rvault_pair_finish(
             Some(b) => b,
             None => return RVAULT_ERR_NULL_ARG,
         };
-        // Consume the handle exactly once: reclaim the box and move the inner
-        // `PairingJoinState` out by value. From here `st` is dangling for the
-        // caller. On the core error path below, `state` was moved into
-        // `pair_finish` and is dropped (zeroized) there — no leak, no double-free.
-        let state = Box::from_raw(st).0;
+        // R6 (Victoria's WAITING semantics): finish BORROWS the handle —
+        // a WAITING result keeps the state valid so the app re-calls on a
+        // timer, and on success the state is marked so a later cancel
+        // (`rvault_pair_cancel_join`) is a no-op. The caller frees the
+        // handle with `rvault_pair_join_state_free` after success. Taking
+        // ownership here (`Box::from_raw`) would free the box on every
+        // return — a use-after-free on the WAITING retry (caught by
+        // Victoria's review).
+        let state = match st.as_mut() {
+            Some(s) => &mut s.0,
+            None => return RVAULT_ERR_NULL_ARG,
+        };
         match ffi_core::pair_finish(path, &pw, state) {
             Ok((vault, sync_note)) => {
                 let rc = deliver_vault(vault, out_vault);
@@ -867,6 +1013,23 @@ pub unsafe extern "C" fn rvault_pair_join_state_free(st: *mut RvaultPairJoinStat
             drop(Box::from_raw(st));
         }
     }));
+}
+
+/// Device B: burn the ceremony — Don't match, a closed sheet, or the app
+/// backgrounding mid-ceremony. Same tombstone semantics as A's cancel;
+/// idempotent; a no-op once the deposit was fetched (a successful finish).
+#[no_mangle]
+pub unsafe extern "C" fn rvault_pair_cancel_join(st: *mut RvaultPairJoinState) -> i32 {
+    catch_boundary(|| {
+        let st = match st.as_mut() {
+            Some(s) => &mut s.0,
+            None => return RVAULT_ERR_NULL_ARG,
+        };
+        match ffi_core::pair_cancel_join(st) {
+            Ok(()) => RVAULT_OK,
+            Err(e) => fail(&e),
+        }
+    })
 }
 
 // ===========================================================================
@@ -1138,6 +1301,67 @@ mod tests {
         let s = CStr::from_ptr(p).to_str().unwrap().to_owned();
         rvault_string_free(p);
         s
+    }
+
+    #[test]
+    fn update_and_delete_roundtrip_with_distinct_deleted_code() {
+        unsafe {
+            let dir = TempVaultDir::new();
+            let path = dir.vault_path();
+            let pw = b"correct horse battery staple";
+            let mut handle: *mut RvaultVault = ptr::null_mut();
+            assert_eq!(
+                rvault_create(path.as_ptr(), pw.as_ptr(), pw.len(), &mut handle),
+                RVAULT_OK
+            );
+            let login = CString::new(
+                r#"{"title":"Mail","username":"jez","password":"old","url":"https://m.example","notes":"n","totp":"JBSWY3DPEHPK3PXP"}"#,
+            )
+            .unwrap();
+            let mut id_out: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                rvault_add_login(handle, login.as_ptr(), &mut id_out),
+                RVAULT_OK
+            );
+            let id = take_string(id_out);
+            let id_c = CString::new(id.clone()).unwrap();
+
+            // Update: same id, every field replaced; a null url/notes/totp CLEARS them.
+            let edited = CString::new(
+                r#"{"title":"Mail 2","username":"jez","password":"new","url":null,"notes":null,"totp":null}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                rvault_update_login(handle, id_c.as_ptr(), edited.as_ptr()),
+                RVAULT_OK
+            );
+            let mut get_out: *mut c_char = ptr::null_mut();
+            assert_eq!(rvault_get(handle, id_c.as_ptr(), &mut get_out), RVAULT_OK);
+            let got: Value = serde_json::from_str(&take_string(get_out)).unwrap();
+            assert_eq!(got["title"], "Mail 2");
+            assert_eq!(got["password"], "new");
+            assert_eq!(got["version"], 2);
+            assert!(got["url"].is_null(), "cleared field stays cleared");
+            assert_eq!(got["has_totp"], false);
+
+            // Delete: list empties; get and a second delete are the
+            // DISTINCT deleted code (the screen says "already deleted").
+            assert_eq!(rvault_delete_item(handle, id_c.as_ptr()), RVAULT_OK);
+            let mut list_out: *mut c_char = ptr::null_mut();
+            assert_eq!(rvault_list(handle, &mut list_out), RVAULT_OK);
+            let list: Value = serde_json::from_str(&take_string(list_out)).unwrap();
+            assert_eq!(list.as_array().unwrap().len(), 0);
+            let mut get_out2: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                rvault_get(handle, id_c.as_ptr(), &mut get_out2),
+                RVAULT_ERR_DELETED
+            );
+            assert_eq!(
+                rvault_delete_item(handle, id_c.as_ptr()),
+                RVAULT_ERR_DELETED
+            );
+            rvault_free(handle);
+        }
     }
 
     #[test]
@@ -1523,6 +1747,17 @@ mod tests {
     /// onto A's bucket. Returns `(vault_b_handle, b_pubkey_hex)`. `a` must be a
     /// live, synced vault handle (the invite code carries A's server URL, so B
     /// needs no separate URL argument here).
+    ///
+    /// R6 flow: A invites → B joins on a worker thread (the FFI call blocks
+    /// polling for A's reveal) → A polls its pairbox and publishes the
+    /// reveal → words match on both sides → B confirms (signed `match`
+    /// slot) → A approves (deposit gated on the match) → B finishes.
+    /// Raw FFI handles are `!Send`; the test's worker thread moves them
+    /// across a spawn boundary, so wrap them (test-only — the production
+    /// code never sends these across threads).
+    struct SendPtr<T>(T);
+    unsafe impl<T> Send for SendPtr<T> {}
+
     unsafe fn pair_b_onto_a(
         a: *mut RvaultVault,
         dir_b: &TempVaultDir,
@@ -1531,25 +1766,51 @@ mod tests {
         let mut code1: *mut c_char = ptr::null_mut();
         let mut state_a: *mut RvaultPairInviteState = ptr::null_mut();
         assert_eq!(rvault_pair_invite(a, &mut code1, &mut state_a), RVAULT_OK);
-        let code1_c = CString::new(take_string(code1)).unwrap();
+        let code1_s = take_string(code1);
 
-        let mut code2: *mut c_char = ptr::null_mut();
-        let mut sas_b: *mut c_char = ptr::null_mut();
-        let mut state_b: *mut RvaultPairJoinState = ptr::null_mut();
-        assert_eq!(
-            rvault_pair_join(code1_c.as_ptr(), &mut code2, &mut sas_b, &mut state_b),
-            RVAULT_OK
-        );
-        let code2_c = CString::new(take_string(code2)).unwrap();
-        take_string(sas_b);
+        // B's join blocks polling for the reveal — run it on a worker
+        // thread while this thread drives A's side.
+        let b_thread = std::thread::spawn(move || unsafe {
+            let code1_c = CString::new(code1_s).unwrap();
+            let mut words_b: *mut c_char = ptr::null_mut();
+            let mut state_b: *mut RvaultPairJoinState = ptr::null_mut();
+            let rc = rvault_pair_join(code1_c.as_ptr(), &mut words_b, &mut state_b);
+            assert_eq!(rc, RVAULT_OK, "pair_join rc");
+            (SendPtr(words_b), SendPtr(state_b))
+        });
 
-        let mut sas_a: *mut c_char = ptr::null_mut();
-        assert_eq!(
-            rvault_pair_sas(a, state_a, code2_c.as_ptr(), &mut sas_a),
-            RVAULT_OK
-        );
-        take_string(sas_a);
-        assert_eq!(rvault_pair_approve(a, state_a, code2_c.as_ptr()), RVAULT_OK);
+        // A: poll for B's join (transient WAITING while it isn't posted).
+        let mut words_a: *mut c_char = ptr::null_mut();
+        let mut join_h: *mut RvaultPairJoin = ptr::null_mut();
+        loop {
+            let rc = rvault_pair_poll_join(a, state_a, &mut words_a, &mut join_h);
+            if rc == RVAULT_ERR_PAIRING_WAITING {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
+            assert_eq!(rc, RVAULT_OK, "pair_poll_join rc");
+            break;
+        }
+
+        let (SendPtr(words_b_ptr), SendPtr(state_b)) = b_thread.join().unwrap();
+        let words_a_s = take_string(words_a);
+        let words_b_s = take_string(words_b_ptr);
+        assert_eq!(words_a_s, words_b_s, "the words must match on both sides");
+
+        // B: user tapped Match → signed match slot.
+        assert_eq!(rvault_pair_confirm_match(state_b), RVAULT_OK);
+
+        // A: approve (transient WAITING until B's match slot lands).
+        loop {
+            let rc = rvault_pair_approve(a, state_a, join_h);
+            if rc == RVAULT_ERR_PAIRING_WAITING {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
+            assert_eq!(rc, RVAULT_OK, "pair_approve rc");
+            break;
+        }
+        rvault_pair_join_free(join_h);
         rvault_pair_invite_state_free(state_a);
 
         let path_b = dir_b.vault_path();
@@ -1597,39 +1858,85 @@ mod tests {
             let code1_s = take_string(code1);
             assert!(!code1_s.is_empty());
 
-            // --- B: join ---
-            let code1_c = CString::new(code1_s).unwrap();
-            let mut code2: *mut c_char = ptr::null_mut();
-            let mut sas_b_out: *mut c_char = ptr::null_mut();
-            let mut state_b: *mut RvaultPairJoinState = ptr::null_mut();
-            let rc = rvault_pair_join(code1_c.as_ptr(), &mut code2, &mut sas_b_out, &mut state_b);
-            assert_eq!(rc, RVAULT_OK, "pair_join rc");
-            assert!(!state_b.is_null());
-            let code2_s = take_string(code2);
-            let sas_b = take_string(sas_b_out);
-            assert_eq!(sas_b.len(), 6);
-            assert!(sas_b.chars().all(|c| c.is_ascii_digit()));
+            // --- B: join on a worker thread (blocks polling the reveal) ---
+            let b_thread = std::thread::spawn(move || {
+                let code1_c = CString::new(code1_s).unwrap();
+                let mut words_b_out: *mut c_char = ptr::null_mut();
+                let mut state_b: *mut RvaultPairJoinState = ptr::null_mut();
+                let rc = rvault_pair_join(code1_c.as_ptr(), &mut words_b_out, &mut state_b);
+                assert_eq!(rc, RVAULT_OK, "pair_join rc");
+                assert!(!state_b.is_null());
+                (SendPtr(words_b_out), SendPtr(state_b))
+            });
 
-            // B can re-display the same SAS from its state handle.
-            let mut sas_b2: *mut c_char = ptr::null_mut();
-            assert_eq!(rvault_pair_join_sas(state_b, &mut sas_b2), RVAULT_OK);
-            assert_eq!(take_string(sas_b2), sas_b);
+            // --- A: poll the pairbox for B's join; publish the reveal ---
+            let mut words_a_out: *mut c_char = ptr::null_mut();
+            let mut join_h: *mut RvaultPairJoin = ptr::null_mut();
+            loop {
+                let rc = rvault_pair_poll_join(a, state_a, &mut words_a_out, &mut join_h);
+                if rc == RVAULT_ERR_PAIRING_WAITING {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    continue;
+                }
+                assert_eq!(rc, RVAULT_OK, "pair_poll_join rc");
+                break;
+            }
 
-            // --- A: compute SAS for B's join code; it MUST match B's ---
-            let code2_c = CString::new(code2_s).unwrap();
-            let mut sas_a_out: *mut c_char = ptr::null_mut();
-            let rc = rvault_pair_sas(a, state_a, code2_c.as_ptr(), &mut sas_a_out);
-            assert_eq!(rc, RVAULT_OK, "pair_sas rc");
-            let sas_a = take_string(sas_a_out);
-            assert_eq!(sas_a, sas_b, "A's and B's SAS must match");
+            let (SendPtr(words_b_out), SendPtr(state_b)) = b_thread.join().unwrap();
+            let words_a = take_string(words_a_out);
+            let words_b = take_string(words_b_out);
+            // R6: four EFF-short words, space-joined — identical on both
+            // sides (the thing that catches a MITM).
+            assert_eq!(words_a.split(' ').count(), 4, "words: {words_a}");
+            assert_eq!(words_a, words_b, "A's and B's words must match");
 
-            // --- A: approve (authorize B + deposit X3DH-encrypted vault key) ---
-            let rc = rvault_pair_approve(a, state_a, code2_c.as_ptr());
-            assert_eq!(rc, RVAULT_OK, "pair_approve rc");
+            // B can re-display the same words from its state handle.
+            let mut words_b2: *mut c_char = ptr::null_mut();
+            assert_eq!(rvault_pair_join_sas(state_b, &mut words_b2), RVAULT_OK);
+            assert_eq!(take_string(words_b2), words_b);
+
+            // --- B: user tapped Match → signed match slot ---
+            assert_eq!(rvault_pair_confirm_match(state_b), RVAULT_OK);
+
+            // R6 (Victoria's WAITING pin, run under ASan): finish BEFORE
+            // A's approve must return WAITING, the handle must stay valid
+            // for the retry, and the handle is never consumed.
+            {
+                let path_b = dir_b.vault_path();
+                let mut vault_b: *mut RvaultVault = ptr::null_mut();
+                let mut sync_note: *mut c_char = ptr::null_mut();
+                let rc = rvault_pair_finish(
+                    path_b.as_ptr(),
+                    pw_b.as_ptr(),
+                    pw_b.len(),
+                    state_b,
+                    &mut vault_b,
+                    &mut sync_note,
+                );
+                assert_eq!(rc, RVAULT_ERR_PAIRING_WAITING, "pre-approve finish rc");
+                assert!(vault_b.is_null());
+                assert!(!state_b.is_null(), "WAITING must not consume the handle");
+                // The borrowed handle is still usable.
+                let mut words_again: *mut c_char = ptr::null_mut();
+                assert_eq!(rvault_pair_join_sas(state_b, &mut words_again), RVAULT_OK);
+                assert_eq!(take_string(words_again), words_b);
+            }
+
+            // --- A: approve (authorize B + deposit; waits for the match) ---
+            loop {
+                let rc = rvault_pair_approve(a, state_a, join_h);
+                if rc == RVAULT_ERR_PAIRING_WAITING {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    continue;
+                }
+                assert_eq!(rc, RVAULT_OK, "pair_approve rc");
+                break;
+            }
+            rvault_pair_join_free(join_h);
             // A's invite state is not consumed by approve — free it.
             rvault_pair_invite_state_free(state_a);
 
-            // --- B: finish (CONSUMES state_b) ---
+            // --- B: finish (BORROWS state_b; R6 WAITING semantics) ---
             let path_b = dir_b.vault_path();
             let mut vault_b: *mut RvaultVault = ptr::null_mut();
             let mut sync_note: *mut c_char = ptr::null_mut();
@@ -1643,9 +1950,13 @@ mod tests {
             );
             assert_eq!(rc, RVAULT_OK, "pair_finish rc");
             assert!(!vault_b.is_null());
-            // Bootstrap sync succeeded, so the note is empty. (state_b is now
-            // consumed — we must NOT free it.)
+            // Bootstrap sync succeeded, so the note is empty.
             assert_eq!(take_string(sync_note), "");
+            // After a successful finish, cancel is a no-op (an onDisappear
+            // after success must never burn anything), and the caller frees
+            // the borrowed handle.
+            assert_eq!(rvault_pair_cancel_join(state_b), RVAULT_OK);
+            rvault_pair_join_state_free(state_b);
 
             // --- B: sync + list shows A's pre-existing item ---
             let url = CString::new(server.url.clone()).unwrap();

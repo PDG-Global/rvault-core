@@ -55,6 +55,7 @@ async fn main() -> ExitCode {
         max_bucket_ct_bytes: config.limits.max_bucket_ct_bytes,
         queue_ttl_secs: config.queue.queue_ttl_secs,
         max_queue_per_recipient: config.queue.max_queue_per_recipient,
+        pairbox_max_slots: config.pairbox.max_slots,
     };
     let store = match SqliteStore::open_with_options(&config.db_path, store_opts) {
         Ok(store) => store,

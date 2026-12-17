@@ -93,34 +93,23 @@ use crate::{Error, Result};
 /// `crate::item::item_type_from_tag` deliberately does not map to any item
 /// type (so a tombstone is never mistaken for — or applied as — a vault
 /// item), leaving the low tag space free for real item types.
-pub const TOMBSTONE_ITEM_TYPE_TAG: u8 = 0xFF;
+pub use rvault_proto::{TOMBSTONE_ITEM_ID_PREFIX, TOMBSTONE_ITEM_TYPE_TAG};
 
-/// Reserved, stable `item_id` prefix for tombstone records: the full id is
-/// `"__rvault_tombstone__:<revoked_device_hex>"`. One tombstone id per
-/// revoked device, so re-revoking the same device updates (LWW) the same
-/// record rather than piling up new ones.
-const TOMBSTONE_ITEM_ID_PREFIX: &str = "__rvault_tombstone__:";
+/// The reserved `item_id` of the tombstone revoking `revoked` — re-exported
+/// from rvault-proto (E5: the definition moved so the sync server can apply
+/// the same rule to its genesis anchor).
+pub use rvault_proto::tombstone_item_id;
 
-/// Meta key under which the locally-honored revocation set is persisted: a
-/// bincode `BTreeMap<[u8;32], u64>` mapping each revoked device pubkey to the
-/// highest `op_counter` seen for it. Presence == revoked. Persisting locally
-/// (rather than re-deriving from the server every sync) is what keeps a
-/// revocation in force even if the server later withholds the tombstone.
-pub const META_REVOKED_DEVICES: &str = "revoked_devices";
+/// Store key for the persisted "ever seen founder-authorized" device set
+/// (the pre-genesis admission path's server-independent revoker base).
+/// On-disk name — NEVER rename: existing vaults store under it, and a
+/// rename silently reads as an empty set (Thomas's blocker).
+const META_KNOWN_DEVICES: &str = "known_devices";
 
-/// Meta key under which the monotonically-growing set of every device this
-/// vault has ever independently verified as founder-authorized is persisted: a
-/// bincode `BTreeSet<[u8;32]>`. Each sync unions the current
-/// `verified_authorized_devices` result into it; it never shrinks. This is the
-/// server-independent basis for admitting a NON-founder revoker whose own
-/// `DeviceEntry` a malicious server is withholding — see the module docs
-/// ("Why the persisted known set").
-pub const META_KNOWN_DEVICES: &str = "known_devices";
-
-/// The reserved tombstone `item_id` for a given revoked device.
-pub fn tombstone_item_id(revoked: &[u8; 32]) -> String {
-    format!("{TOMBSTONE_ITEM_ID_PREFIX}{}", hex::encode(revoked))
-}
+/// Store key for the persisted revoked-device set (device pub → the
+/// op_counter of the honored tombstone that revoked it). On-disk name —
+/// NEVER rename (see `META_KNOWN_DEVICES`).
+const META_REVOKED_DEVICES: &str = "revoked_devices";
 
 /// Builds and signs the tombstone [`Record`] attesting that `target` was
 /// revoked by `identity`'s device at `op_counter`.
@@ -170,62 +159,7 @@ pub fn build_tombstone_record(
     Ok(rec)
 }
 
-/// The intrinsic (stateless) claim a tombstone [`Record`] makes, once its
-/// self-contained checks pass: "`revoker` revoked `revoked` at `op_counter`".
-/// Eligibility of the revoker (has this vault ever seen it authorized? is it
-/// itself revoked?) is deliberately NOT decided here — that is stateful and
-/// handled by [`honor_tombstones`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TombstoneClaim {
-    pub revoker: [u8; 32],
-    pub revoked: [u8; 32],
-    pub op_counter: u64,
-}
-
-/// Validates the intrinsic, self-contained part of a candidate tombstone
-/// [`Record`] and returns the [`TombstoneClaim`] it makes, or `None` (silently
-/// ignored, never an error) if any check fails: correct `item_type_tag`; the
-/// enclosing `Record.sig` verifies over [`record_signing_bytes`] under
-/// `record.device_pub`; the inner `revoked_by_pub == record.device_pub` (the
-/// revoker names itself); the target is not the `founder` (un-revocable trust
-/// anchor); and `op_counter != 0` (freshness floor). Whether the revoker is
-/// *eligible* to be honored is decided statefully by [`honor_tombstones`].
-pub fn verify_tombstone(record: &Record, cap: &str, founder: &[u8; 32]) -> Option<TombstoneClaim> {
-    if record.item_type_tag != TOMBSTONE_ITEM_TYPE_TAG {
-        return None;
-    }
-    // The enclosing record signature must verify under its device_pub.
-    if !record_sig_is_valid(record, &record_signing_bytes(cap, record)) {
-        return None;
-    }
-    let payload: RevocationTombstone = bincode::deserialize(&record.ct).ok()?;
-    // The record's `item_id` must be the reserved id for THIS target, so a
-    // single authorized-but-malicious device cannot write many distinct-id
-    // records all revoking one victim (which would evade the per-target LWW
-    // dedup — `version = op_counter` keyed on `(cap, item_id)` — and inflate
-    // the tombstone-record population that honoring iterates and Ed25519-
-    // verifies). Binding id→target collapses each target to one tombstone row.
-    if record.item_id != tombstone_item_id(&payload.revoked_device_pub) {
-        return None;
-    }
-    // The revoker must name itself (no third party can be forged in).
-    if payload.revoked_by_pub != record.device_pub {
-        return None;
-    }
-    // The founder / local trust anchor is un-revocable.
-    if payload.revoked_device_pub == *founder {
-        return None;
-    }
-    // Freshness floor (op_counter is a u64; 0 is the never-used baseline).
-    if payload.op_counter == 0 {
-        return None;
-    }
-    Some(TombstoneClaim {
-        revoker: record.device_pub,
-        revoked: payload.revoked_device_pub,
-        op_counter: payload.op_counter,
-    })
-}
+pub use rvault_proto::{verify_tombstone, TombstoneClaim};
 
 /// Honors a batch of candidate tombstone `records` against `eligible_revokers`
 /// (the founder-verified-current ∪ persisted-known set — see the module docs),

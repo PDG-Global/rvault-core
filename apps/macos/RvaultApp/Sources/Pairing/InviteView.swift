@@ -2,17 +2,18 @@
 import SwiftUI
 import RvaultKit
 
-/// Device-A pairing window: request an invite (`code1`), take device B's
-/// `code2`, compare the Short Authentication String (SAS) out-of-band, then
-/// approve. Opened via `Window("Pair a device", id: "pair")` from the
-/// menu-bar popover, only reachable while the vault is unlocked — see
-/// `RvaultAppMain`. Device-B's "join" flow lives in `OnboardingView`.
+/// Device-A pairing window (R6, spec §6.5): show the pairing QR code, wait
+/// for the other device to join, compare four words, click Match. Nothing
+/// is typed and there's no second code. Don't Match or closing the window
+/// mid-ceremony burns the ceremony. Opened via `Window("Add a device",
+/// id: "pair")` from the menu-bar popover while unlocked. Device B's side
+/// is `OnboardingView`'s pair-in flow.
 struct InviteView: View {
     let vault: Vault
     let session: VaultSession
 
+    @Environment(\.dismissWindow) private var dismissWindow
     @State private var model: PairingModel
-    @State private var code2Input = ""
 
     init(vault: Vault, session: VaultSession) {
         self.vault = vault
@@ -22,72 +23,45 @@ struct InviteView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Pair a New Device").font(.headline)
+            Text("Add Another Device").font(.headline)
 
             switch model.step {
             case .idle:
-                Text("Start an invite, then read the code it gives you to the other device.")
+                Text("On the other device, open rvault and choose Use an Existing Vault. Then show the pairing code here and scan it there.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Spacer()
-                    Button("Start Invite") { model.startInvite() }
+                    Button("Show Pairing Code") { model.startInvite() }
                         .keyboardShortcut(.defaultAction)
                         .disabled(model.isWorking)
                 }
 
-            case .invited(let invite):
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Read this code to the other device:")
+            case .showingCode(let invite):
+                VStack(spacing: 12) {
+                    Text("Scan this with the other device").font(.callout)
+                    PairingQRCode(text: invite.code1)
+                        .frame(width: 220, height: 220)
+                    Label("Waiting for the other device…", systemImage: "hourglass")
                         .font(.callout)
-                    Text(invite.code1)
-                        .font(.system(.title2, design: .monospaced))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .center)
+                        .foregroundStyle(.secondary)
+                    Code1FallbackView(code1: invite.code1)
                 }
-
-                Divider()
-
-                Text("Then enter the code shown on the other device:")
-                    .font(.callout)
-                TextField("Other device's code", text: $code2Input)
-                    .textFieldStyle(.roundedBorder)
-                    .disabled(model.isWorking)
-                    .onSubmit { model.computeSAS(invite: invite, code2: code2Input) }
+                .frame(maxWidth: .infinity)
                 HStack {
                     Spacer()
-                    Button("Continue") { model.computeSAS(invite: invite, code2: code2Input) }
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(model.isWorking || code2Input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("Cancel", role: .cancel) { model.cancel() }
                 }
 
-            case .sasReady(let invite, let code2, let sas):
-                Text("Compare this code with the other device")
-                    .font(.subheadline)
-                // Shown VERBATIM — no truncation/reformatting, so a
-                // mismatch can never be mistaken for a match.
-                Text(sas)
-                    .font(.system(.title, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                Text("Only approve if this matches EXACTLY what's shown on the other device.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                HStack {
-                    Button("Cancel", role: .cancel) {
-                        model.reset()
-                        code2Input = ""
-                    }
-                    Spacer()
-                    // Separate, explicit action from the SAS display above —
-                    // approval is never automatic.
-                    Button("SAS Matches — Approve") { model.approve(invite: invite, code2: code2) }
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(model.isWorking)
-                }
+            case .compare(_, let words):
+                compareView(words: words, waiting: false)
+
+            case .waitingForOther(_, let words):
+                compareView(words: words, waiting: true)
 
             case .approved:
-                Label("Device Paired", systemImage: "checkmark.circle.fill")
+                Label("Device Added", systemImage: "checkmark.circle.fill")
                     .font(.headline)
                     .foregroundStyle(.green)
                 Text("The other device can now finish setup with its own master password.")
@@ -95,20 +69,46 @@ struct InviteView: View {
                     .foregroundStyle(.secondary)
                 HStack {
                     Spacer()
-                    Button("Pair Another Device") {
-                        model.reset()
-                        code2Input = ""
-                    }
+                    Button("Done") { dismissWindow(id: "pair") }
+                        .keyboardShortcut(.defaultAction)
                 }
             }
 
             if let errorMessage = model.errorMessage {
                 Text(errorMessage)
-                    .font(.caption)
+                    .font(.callout)
                     .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding()
-        .frame(width: 380)
+        .frame(width: 400)
+        // Closing the window mid-ceremony counts as Don't Match.
+        .onDisappear { model.cancel() }
+    }
+
+    @ViewBuilder
+    private func compareView(words: PairingWords, waiting: Bool) -> some View {
+        Text("Do these words match the other device?").font(.callout.bold())
+        Text(PairingCopy.compareHint)
+            .font(.callout)
+            .foregroundStyle(.secondary)
+        PairingWordsView(words: words)
+        if waiting {
+            Label("Waiting for the other device to tap Match…", systemImage: "hourglass")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { model.cancel() }
+            }
+        } else {
+            HStack {
+                Button("Don't Match", role: .destructive) { model.cancel(message: PairingCopy.dontMatch) }
+                Spacer()
+                Button("Match") { model.match() }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
     }
 }

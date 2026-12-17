@@ -19,7 +19,7 @@
 set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly RVAULT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+readonly RVAULT_DIR="$(cd "${SCRIPT_DIR}/../../rvault" && pwd)"
 readonly TARGET_DIR="${RVAULT_DIR}/target"
 readonly OUT_DIR="${SCRIPT_DIR}"
 readonly XCFRAMEWORK="${OUT_DIR}/RvaultFFI.xcframework"
@@ -48,10 +48,12 @@ readonly EXPECTED_SYMBOLS=(
     "_rvault_sync"
     "_rvault_sync_server_url"
     "_rvault_pair_invite"
-    "_rvault_pair_sas"
+    "_rvault_pair_poll_join"
+    "_rvault_pair_join_free"
     "_rvault_pair_approve"
     "_rvault_pair_invite_state_free"
     "_rvault_pair_join"
+    "_rvault_pair_confirm_match"
     "_rvault_pair_join_sas"
     "_rvault_pair_finish"
     "_rvault_pair_join_state_free"

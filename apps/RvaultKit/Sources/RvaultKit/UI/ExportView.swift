@@ -27,6 +27,11 @@ public struct ExportView: View {
     }
 
     public var body: some View {
+        #if os(iOS)
+        iOSBody
+            .onAppear { model.backoff.start() }
+            .onDisappear { model.wipeSecrets(); model.backoff.stop() }
+        #else
         VStack(alignment: .leading, spacing: 12) {
             Text("Export Vault").font(.headline)
             switch model.step {
@@ -40,7 +45,150 @@ public struct ExportView: View {
         .padding()
         .onAppear { model.backoff.start() }
         .onDisappear { model.wipeSecrets(); model.backoff.stop() }
+        #endif
     }
+
+    #if os(iOS)
+    // MARK: - iOS: a grouped form per step, Cancel in the bar, the step's
+    // action as one prominent button. Same steps and wording as the Mac.
+
+    private var iOSBody: some View {
+        Form {
+            switch model.step {
+            case .explain:
+                Section {
+                    Text("This saves every login to a KeePass file (.kdbx), protected by a passphrase you choose. Anyone with the file and the passphrase can read every password in it. Keep both somewhere safe, apart from each other.")
+                } footer: {
+                    Text("The file is a snapshot. It won't update when your vault changes.")
+                }
+                primaryRow("Continue", enabled: true) { model.goToVerify() }
+
+            case .verify:
+                Section {
+                    SecureField("Master password", text: $model.currentPassword)
+                        .accessibilityLabel("Master password")
+                        .disabled(model.isWorking || model.backoff.isWaiting)
+                        .onSubmit { Task { await model.verify() } }
+                } header: {
+                    Text("Master Password")
+                } footer: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        FormErrorText(message: model.backoff.message ?? model.verifyError)
+                        Text("Enter your master password to continue. Touch ID and Face ID can't be used here.")
+                    }
+                }
+                primaryRow("Continue", enabled: !model.currentPassword.isEmpty && !model.isWorking && !model.backoff.isWaiting) {
+                    Task { await model.verify() }
+                }
+
+            case .passphrase:
+                Section {
+                    SecureField("Export passphrase", text: $model.passphrase)
+                        .accessibilityLabel("Export passphrase")
+                    SecureField("Confirm", text: $model.confirm)
+                        .accessibilityLabel("Confirm export passphrase")
+                        .onSubmit { model.continueToLocation() }
+                } header: {
+                    Text("Export Passphrase")
+                } footer: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if !model.passphrase.isEmpty {
+                            Text("Strength: \(model.strength.rawValue)")
+                        }
+                        FormErrorText(message: model.passphraseError)
+                        FormErrorText(message: model.confirmError)
+                        Text("Tip: several random words, like \"orbit candle maple tunnel\", are easy to remember and hard to guess.")
+                    }
+                }
+                primaryRow("Continue", enabled: model.canContinueFromPassphrase) { model.continueToLocation() }
+
+            case .location:
+                Section {
+                    if model.showSpinner {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("Exporting…")
+                        }
+                        .accessibilityElement(children: .combine)
+                    } else {
+                        Text("Choose where to save the file.")
+                    }
+                } footer: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        FormErrorText(message: model.exportError)
+                        if pickerCancelled {
+                            Text("Nothing was saved. Choose a location to try again.")
+                        }
+                    }
+                }
+                primaryRow("Choose Location…", enabled: !model.isWorking) { chooseLocation() }
+
+            case .done(let s):
+                Section {
+                    Label {
+                        Text("Exported \(s.logins) \(s.logins == 1 ? "login" : "logins") (\(s.withTotp) with two-factor codes).")
+                    } icon: {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                    }
+                    if s.skipped > 0 {
+                        Text(s.skipped == 1
+                             ? "1 item wasn't exported because KeePass can't hold it."
+                             : "\(s.skipped) items weren't exported because KeePass can't hold them.")
+                            .foregroundStyle(.secondary)
+                    }
+                } footer: {
+                    if let url = exportedURL, Self.isSynced(url) {
+                        Text("This folder syncs to the cloud. Your export was copied off this device.")
+                    }
+                }
+                primaryRow("Done", enabled: true) { onClose() }
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle("Export Vault")
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(true)
+        .toolbar {
+            if !isDone {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel", role: .cancel) { onClose() }
+                        .disabled(model.isWorking)
+                }
+            }
+        }
+        .sheet(item: $pickerItem) { item in
+            DocumentExporter(url: item.url) { picked in
+                removeTemp(item.url)
+                pickerItem = nil
+                if let picked {
+                    exportedURL = picked
+                    model.finish()
+                } else {
+                    pickerCancelled = true
+                }
+            }
+        }
+    }
+
+    private var isDone: Bool {
+        if case .done = model.step { return true }
+        return false
+    }
+
+    /// The step's action: one full-width prominent button under the form.
+    private func primaryRow(_ title: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+        Section {
+            Button(action: action) {
+                Text(title).frame(maxWidth: .infinity, minHeight: 34)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(!enabled)
+        }
+        .listRowInsets(EdgeInsets())
+        .listRowBackground(Color.clear)
+    }
+    #endif
 
     // MARK: - Steps
 

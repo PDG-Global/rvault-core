@@ -34,34 +34,91 @@ Status as of 26 November 2026:
 
 - **R1/R2 — device-set epochs** (signed, hash-chained full-set device
   epochs replacing the authorization-chain walk + revocation tombstones
-  + persisted known-device set). The wire format, client validation and
-  the signing flows have landed (epoch work items E1–E3); server
-  enforcement (E4) has not. **Until E4 lands, the server does not
-  enforce the epoch rules** — the trust model in this document still
-  rests on the walk + tombstones + known-set mechanisms described below.
+  + persisted known-device set). The wire format, client validation,
+  the signing flows, server enforcement (E4) and the tombstone cutover
+  (E5) have all landed: the server enforces epochs post-genesis, the
+  client's admission set is the validated epoch set once one is held,
+  and tombstones remain only on the pre-genesis legacy path (and as the
+  verified genesis anchor — see R3).
 
 **Open**
 
-- **R3 — backdated revocations.** A revoked device plus a malicious
-  server can revoke an honest device on peers that sync later. *Expected
-  to be closed when epochs replace tombstones (E4/E5); to be re-assessed
-  then* — epochs are exact-successor and signed, so a backdated
-  revocation cannot be expressed, but that is not proven until the
-  tombstone path is retired.
+- ~~**R3 — backdated revocations.**~~ **Closed (E5).** Two layers.
+  Post-genesis the tombstone path is retired: the client's admission set
+  is the validated epoch set (a backdated revocation cannot be
+  expressed — epochs are exact-successor and signed), and the server
+  refuses tombstone records outright. At genesis, the server's anchor
+  now admits a tombstone only if it is cryptographically verified:
+  bucket-bound signature, the signer in the walk-authorized set, the
+  target not a walk root, and the op_counter fresh for that signer —
+  the rule lives in rvault-proto so client and server share it, and
+  mutual revocation excludes both sides deterministically. (The
+  maintainer's fix-or-accept call: fix.)
 - **Freshness on first contact (standing residual).** A malicious server
   can withhold the newest state from a brand-new device's first sync,
   exactly as today; fork detection catches it only after the device
   talks to an honest peer.
-- **R4 — revocation-upload window.** A revocation whose upload is
-  dropped or raced leaves the revoker still trusting the removed device
-  and its writes still landing. Epochs close it (the revoker pins its
-  epoch locally before upload, and the server refuses the target's
-  record writes once the epoch lands) — open until the epoch mechanism
-  above is live.
-- **R6 — pairing hardening.** ZRTP-ordered commitment over the X3DH
-  transcript, capability removed from the invite code, word-based SAS,
-  and X3DH hygiene fixes. Open; pairing is as described in "Device
-  authorization chains & pairing" below.
+- **R4 — revocation-upload window. Mitigated (E4/E5).** The revoker
+  pins its epoch locally before upload, and once the epoch lands the
+  server refuses the target's record writes inside the write
+  transaction. The window is shrunk to **the revoker's epoch-upload
+  latency**: before the epoch lands, the removed device can still write.
+  Residual accepted.
+- **R6 — pairing hardening. Closed (R6 PR-A + PR-B).** PR-A: the X3DH
+  hygiene layer (verify-before-DH, identity-as-prekey refusal, constant-time
+  low-order/zero-output checks, both Ed25519 identities bound into the
+  shared-secret derivation in fixed initiator-then-responder order — a
+  wire-visible change to `S`, so no build was tagged between PR-A and
+  PR-B). PR-B: the ceremony — code1 carries no capability and no bundle,
+  only the ZRTP-ordered commitment; the exchange runs through the
+  server's pairbox; the SAS is four words; the capability moves only
+  after both sides confirm. See "Device authorization chains & pairing"
+  below.
+
+**E4 note (under R3) — resolved in E5.** The genesis anchor no longer
+trusts id-matched tombstone rows; it admits only verified ones (see the
+R3 entry above). The old `tombstoned_set` behaviour is gone.
+
+**E4 — the server enforces epochs.** The sync server keeps an
+append-only `epochs` table per bucket with a compare-and-swap head
+pointer, and validates every epoch write in one transaction with the
+same pure functions the client uses (rvault-proto; the server never
+depends on rvault-core): structure, signature, chain link against the
+STORED head, authority, and the signer's authorization. Genesis anchors
+in the server's own verified device walk minus its stored tombstones —
+never a client-supplied trust set. An identical retry is idempotent; a
+different epoch at the head's id is answered 409 with the current head,
+which is the client rebase flow's input; a predecessor the table never
+stored is accepted only when a stored successor's hash certifies it
+(gap-fill — the chain is the authority there). Once a genesis has
+landed, authorization for every write — records, pairing and queue
+deposits — reads the materialized device set of the LATEST epoch, and
+direct device-list mutations are refused (`409 epoch_required`): **E4
+stops WRITES by revoked devices immediately; their READS persist until
+key rotation, exactly as before** — a revoked device holding the
+capability can still pull what the bucket serves. Clients write
+endpoint-first (`PUT /epoch`) and heal chain gaps both directions:
+down via `GET /epochs`, up via the accepted-epoch history every client
+keeps and re-verifies before re-sending; a 404 means an old server and
+is remembered, with the record path as fallback.
+
+**Epoch labels are sealed** (the E3-follow-up wire change, "option C":
+random nonce + carry-forward). A device's label in a `DeviceEpoch` is
+`key_tag[4] ‖ nonce[12] ‖ ct[80]` — the padded label
+(`len[1] ‖ label[len] ‖ zeros`, canonical) under AEAD with a dedicated
+label key HKDF-derived from the vault key (`info = "rvault epoch label v1"`),
+AAD = SHA-256(capability) ‖ device pubkey. The server and epoch
+validation see only opaque fixed-size bytes; the authority rules
+(including rule-4 "labels otherwise identical") compare sealed bytes,
+and unchanged labels are carried forward verbatim, never re-encrypted,
+so a re-seal cannot self-authorize. The label key rotates with the
+vault key; old label keys stay in the keyring like envelopes, so
+mixed-key epochs open. A label that fails to open displays as
+"Unnamed device" — the code is the identity and the trust screen is
+never blocked on a label. Client-side rules moved off the wire with
+sealing: 1..=63 UTF-8 bytes and the control/bidi-override ban are
+enforced at seal and at open, and decryption rejects non-canonical
+padding so a label has exactly one valid encoding.
 
 Further standing residuals, stated not hidden: a **not-yet-revoked
 compromised device** keeps the same power it has today until it is
@@ -139,26 +196,69 @@ corrupt a local item, or permanently break future sync for the vault.
 ## Device authorization chains & pairing (C2)
 
 Adding a second (or Nth) device to a vault happens by X3DH pairing
-(`rvault-core::pair`): the two devices derive a shared secret via X3DH,
-display a short authentication string (SAS) derived from it for the
-user to compare out of band, and — only once the user confirms the two
-match — the existing device (1) signs a fresh, counter-fresh
-`add_device` attestation for the new device (this is the authorization
-chain entry `verified_authorized_devices` above walks) and (2)
-transfers the vault key to the new device, encrypted under the X3DH
-shared secret, via the server's blind `/pair` endpoint. The server
-relays only opaque, X3DH-encrypted bytes; it never sees the vault key
-or the SAS.
+(`rvault-core::pair`). R6 reshaped the ceremony:
 
-Both the invite code and the reply code are carried directly between
-the user's own two devices over a channel the user trusts is authentic
-(typed, scanned, read aloud, ...) — the sync server is never in the
-path of either code. That two-way, server-independent transfer is the
-actual authentication boundary; the SAS is a final integrity check on
-top of it (catching transcription errors or a corrupted/substituted
-invite), not a defense against an attacker who can intercept and
-rewrite *both* out-of-band transfers. See `rvault-core::pair`'s module
-docs for the precise, narrower claim.
+1. **code1** (the invite) carries only the server URL, A's identity,
+   the founder pin, a random session token, the ceremony version byte,
+   and `commit_A` — a ZRTP-ordered SHA-256 commitment to the X3DH
+   ephemeral A *will* reveal. No capability, no X3DH bundle.
+2. B posts its public X3DH values (identity, ephemeral) to the
+   server's **pairbox** — a keyed, one-write mailbox addressed by
+   `SHA-256(token)`, so the raw token never crosses the wire — signed
+   by B. Only then does A publish its **reveal** (its bundle + the
+   commitment nonce) to the same pairbox. B verifies the reveal against
+   `commit_A` *before* any DH; a mismatch aborts the ceremony and burns
+   B's join slot — no retry on the same code.
+3. Both sides derive the X3DH shared secret and display a **four-word
+   SAS** (EFF short wordlist, ~41 bits, rejection-sampled over the
+   transcript digest, which binds both sides' full public values).
+4. Only after BOTH the user taps Match on A *and* B's signed `match`
+   confirmation (over the transcript digest) lands does A (5) sign the
+   add-device authorization (epoch-native post-genesis, device-chain
+   pre-genesis) and (6) deposit the vault key **and the capability** —
+   inside the AEAD plaintext, bound by AAD to B's identity, the token,
+   and the transcript. B fetches the deposit with a proof-of-key gated
+   on being the join's writer.
+
+The server relays only opaque, signed, X3DH-encrypted bytes; it never
+sees the vault key, the capability, the raw token, or the SAS.
+
+The invite code is carried directly between the user's own two devices
+over a channel the user trusts is authentic (typed, scanned, read
+aloud, ...). That transfer, plus the SAS comparison, is the actual
+authentication boundary; the SAS catches transcription errors, a
+substituted invite, and a pairbox-tampering relay (one guess per
+ceremony), but not an attacker who can intercept and rewrite the
+out-of-band code *and* present convincing words on both sides. See
+`rvault-core::pair`'s module docs for the precise, narrower claim.
+
+**Pairbox denial-of-service, accepted.** A stranger who sees code1
+before B uses it could race B's join (the one-write rule then 409s B's
+real join) or post junk into other slots — burning that ceremony. The
+attacker gains nothing else: they cannot complete the ceremony (the
+deposit is gated on B's signed match and the AEAD key), and a raced
+ceremony is loudly unusable rather than silently weakened. Mitigations:
+the pairbox is addressable only by `SHA-256(token)` (offline guessing
+is infeasible), slots expire with the 10-minute ceremony TTL, a global
+slot cap bounds memory, and the global per-IP rate limit applies. The
+user-facing remedy is to generate a fresh invite.
+
+**Burns stick (R6 review).** A burn is not "free the slot" — any slot
+delete (a Don't match, a commitment mismatch, a cancel on either side)
+tombstones the whole ceremony hash server-side until the pairing TTL
+sweeps it: no slot under a burned hash accepts a write again. On the
+client a burned ceremony state is terminal (the `Burned` phase / flag
+refuses every later step), and both cancel entry points
+(`pair_cancel_invite`, `pair_cancel_join`) are idempotent best-effort
+burns that become no-ops once the ceremony has succeeded (A's deposit
+committed / B's deposit fetched), so an `onDisappear` after success can
+never undo anything. Conflicts on pairbox writes are typed aborts
+(`PairingConflict`), not booleans a caller can ignore — a squatted join
+slot is the clearest sign of interception. The database holds only a
+keyed derivative of the slot hash, never the raw value, so a database
+copy alone cannot be replayed against the live server. The typed errors
+map to distinct FFI codes (`-18` WAITING, `-20` BURNED, `-21` CONFLICT,
+`-22` NOT_ADMIN) so apps match on codes, never on strings.
 
 Every device's authorization chain — however many pairing hops deep it
 joined — is verified back to the same locally-pinned trust anchor: the

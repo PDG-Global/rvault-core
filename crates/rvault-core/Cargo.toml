@@ -27,6 +27,7 @@ data-encoding.workspace = true
 # Already a workspace dependency (used by `ratchet-crypto`), so this adds no
 # new crate to the dependency graph.
 subtle.workspace = true
+x25519-dalek.workspace = true
 # `bincode`: the delta channel's canonical `Record` plaintext encoding, and
 # `tracing`: redacted, count-only logging on the best-effort delta path. Both
 # are already workspace dependencies (used by `ratchet-crypto`), so neither

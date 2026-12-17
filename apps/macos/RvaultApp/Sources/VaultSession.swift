@@ -142,12 +142,22 @@ final class VaultSession: @unchecked Sendable {
     static let biometryName = "Touch ID"
 
     /// Device-B "pair-in" onboarding path: consumes `join` (already produced
-    /// by `PairJoin.join(code1:)` and SAS-confirmed out-of-band by the user)
+    /// by `PairJoin.join(code1:)` and word-confirmed by the user, R6)
     /// and finishes the ceremony, writing a brand-new vault at
     /// `VaultLocation.vaultURL(appGroup:)`.
     /// Returns the (possibly empty) non-fatal sync note from `PairJoin.finish`.
     func finishPairing(_ join: PairJoin, masterPassword pw: [UInt8]) async throws -> String {
-        let (v, note) = try await join.finish(path: VaultLocation.vaultURL(appGroup: VaultLocation.rvaultAppGroup), masterPassword: pw)
+        // R6: finish returns nil until device A has deposited the key;
+        // retry once a second. The join's TTL ends the wait, and the screen's
+        // Cancel cancels this task.
+        let path = VaultLocation.vaultURL(appGroup: VaultLocation.rvaultAppGroup)
+        var finished: (Vault, String)?
+        while finished == nil {
+            try Task.checkCancellation()
+            finished = try await join.finish(path: path, masterPassword: pw)
+            if finished == nil { try await Task.sleep(nanoseconds: 1_000_000_000) }
+        }
+        let (v, note) = finished!
         setUnlocked(v)
         scheduleAutoLock()
         if !note.isEmpty { pendingSyncNote = note }

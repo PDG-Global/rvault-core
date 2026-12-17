@@ -7,6 +7,12 @@ public struct ItemSummary: Codable, Identifiable, Sendable {
     public let username: String
     public let url: String?          // absent-when-nil in JSON → decodes to nil
     public let has_totp: Bool
+    /// Set when this item is a conflict copy: the id of the login both
+    /// devices edited, and when the copy was made (unix seconds).
+    public var conflict_of: String? = nil
+    public var conflicted_at: Int64? = nil
+
+    public var isConflictCopy: Bool { conflict_of != nil }
 }
 public struct ItemDetail: Codable, Sendable {
     public let id: String
@@ -19,6 +25,8 @@ public struct ItemDetail: Codable, Sendable {
     public let notes: String?        // always present (nullable)
     public let totp: String?         // otpauth:// URI (secret), always present (nullable)
     public let has_totp: Bool
+    public var conflict_of: String? = nil
+    public var conflicted_at: Int64? = nil
 }
 public struct NewLogin: Codable, Sendable {   // matches AddLoginReq: {title,username,password,url?,notes?,totp?}
     public var title: String

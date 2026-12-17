@@ -3,13 +3,13 @@
 # rvault-server — multi-stage build for a minimal, non-root runtime image.
 #
 # Build context MUST be the repo root (the directory containing both
-# `crates/` and `deploy/`), e.g.:
+# `rvault/` and `deploy/`), e.g.:
 #   docker build -f deploy/Dockerfile .
 
 FROM rust:1.85-bookworm AS builder
 WORKDIR /app
-COPY Cargo.toml Cargo.lock ./
-COPY crates/ ./crates/
+COPY rvault/Cargo.toml rvault/Cargo.lock ./
+COPY rvault/crates/ ./crates/
 RUN cargo build --release -p rvault-server
 
 FROM debian:bookworm-slim

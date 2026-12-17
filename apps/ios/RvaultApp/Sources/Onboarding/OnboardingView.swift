@@ -7,52 +7,73 @@ import RvaultKit
 /// RvaultKit call-pattern level (only the layout is iOS-native):
 ///   - Create a brand-new vault (device A's very first setup).
 ///   - Pair in as a second device against an already-existing vault (the
-///     device-B "join" side of the X3DH pairing ceremony, here with an
-///     added QR-scan option for `code1` — device A's invite UI is
-///     `Pairing/InviteView.swift`, Task 6). The `.confirmSAS` step also
-///     surfaces `join.code2` (text + `QRCodeImage`) for the user to relay
-///     back to device A, which needs it for `invite.sas(code2:)`/
-///     `invite.approve(code2:)` — without this, device A could never
-///     obtain `code2` and the ceremony couldn't complete (Task 6 fix
-///     round 1).
+///     device-B "join" side of the R6 pairing ceremony: scan device A's
+///     code, compare four words, tap Match. Device A's side is
+///     `Pairing/InviteView.swift`.
 struct OnboardingView: View {
     var session: VaultSession
 
-    private enum Mode: String, CaseIterable, Identifiable {
-        case create = "Create Vault"
-        case pairIn = "Pair with a Device"
-        var id: String { rawValue }
-    }
-
-    @State private var mode: Mode = .create
+    private enum Route: Hashable { case create, pairIn }
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+            VStack(spacing: 0) {
+                Spacer(minLength: 40)
+                VStack(spacing: 14) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 38, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 84, height: 84)
+                        .background(Color.accentColor.gradient, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .accessibilityHidden(true)
                     Text("Welcome to rvault")
-                        .font(.title2.bold())
-                        .frame(maxWidth: .infinity, alignment: .center)
-
-                    Picker("", selection: $mode) {
-                        ForEach(Mode.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-
-                    switch mode {
-                    case .create: CreateVaultView(session: session)
-                    case .pairIn: PairInView(session: session)
-                    }
+                        .font(.largeTitle.bold())
+                        .multilineTextAlignment(.center)
+                    Text("Your passwords, encrypted on your devices. Only you hold the key.")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
                 }
-                .padding()
+                Spacer(minLength: 40)
+                VStack(spacing: 12) {
+                    NavigationLink(value: Route.create) {
+                        Text("Create a New Vault").frame(maxWidth: .infinity, minHeight: 34)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    NavigationLink(value: Route.pairIn) {
+                        Text("Use an Existing Vault").frame(maxWidth: .infinity, minHeight: 34)
+                    }
+                    .buttonStyle(.bordered)
+                    Text("Already use rvault on another device? Choose Use an Existing Vault to pair this one.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.top, 4)
+                }
+                .controlSize(.large)
+                .padding(.bottom, 24)
             }
-            .navigationBarTitleDisplayMode(.inline)
+            .padding(.horizontal, 24)
+            .frame(maxWidth: 460)
+            .navigationDestination(for: Route.self) { route in
+                switch route {
+                case .create:
+                    CreateVaultView(session: session)
+                case .pairIn:
+                    ScrollView {
+                        PairInView(session: session).padding()
+                    }
+                    .navigationTitle("Use an Existing Vault")
+                    .navigationBarTitleDisplayMode(.inline)
+                }
+            }
         }
     }
 }
 
 /// Device A's very first setup: pick a master password, create the vault.
+/// A grouped form with labelled fields, the one sentence that matters (no
+/// one can recover this password), and the action as one prominent button.
 private struct CreateVaultView: View {
     var session: VaultSession
 
@@ -61,29 +82,64 @@ private struct CreateVaultView: View {
     @State private var errorMessage: String?
     @State private var isWorking = false
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            SecureField("Master password", text: $password)
-                .textFieldStyle(.roundedBorder)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .disabled(isWorking)
-            SecureField("Confirm password", text: $confirm)
-                .textFieldStyle(.roundedBorder)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .disabled(isWorking)
-                .onSubmit { create() }
+    private var longEnough: Bool { PasswordPolicy.isLongEnough(password) }
+    private var mismatch: Bool { !confirm.isEmpty && password != confirm }
 
-            if let errorMessage {
-                Text(errorMessage).font(.caption).foregroundStyle(.red)
+    var body: some View {
+        Form {
+            Section {
+                SecureField("Master password", text: $password)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .disabled(isWorking)
+                SecureField("Confirm password", text: $confirm)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .disabled(isWorking)
+                    .onSubmit { create() }
+            } header: {
+                Text("Master Password")
+            } footer: {
+                VStack(alignment: .leading, spacing: 6) {
+                    if mismatch {
+                        Text("The passwords don't match.").foregroundStyle(.red)
+                    } else if !password.isEmpty && !longEnough {
+                        Text("Use at least 12 characters.").foregroundStyle(.red)
+                    } else {
+                        Text("At least 12 characters. A few random words work well.")
+                    }
+                    if let errorMessage {
+                        Text(errorMessage).foregroundStyle(.red)
+                    }
+                }
             }
 
-            Button("Create Vault") { create() }
+            Section {
+                Label {
+                    Text("No one, including us, can recover this password. If you forget it, this vault can't be opened.")
+                } icon: {
+                    Image(systemName: "exclamationmark.lock.fill").foregroundStyle(.orange)
+                }
+            }
+
+            Section {
+                Button { create() } label: {
+                    HStack(spacing: 8) {
+                        if isWorking { ProgressView().tint(.white) }
+                        Text(isWorking ? "Creating Vault…" : "Create Vault")
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 34)
+                }
                 .buttonStyle(.borderedProminent)
-                .frame(maxWidth: .infinity)
-                .disabled(isWorking || password.isEmpty || password != confirm)
+                .controlSize(.large)
+                .disabled(isWorking || !longEnough || password != confirm)
+            }
+            .listRowInsets(EdgeInsets())
+            .listRowBackground(Color.clear)
         }
+        .formStyle(.grouped)
+        .navigationTitle("Create a New Vault")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     private func create() {
@@ -105,131 +161,110 @@ private struct CreateVaultView: View {
             do {
                 try await session.create(masterPassword: pw)
             } catch {
-                errorMessage = "Couldn't create vault (\(error))."
+                errorMessage = "Couldn't create the vault. Try again."
             }
         }
     }
 }
 
-/// Device B's "pair-in" flow: obtain the invite code (code1) shown by
-/// device A — either scanned via `QRScannerView` or typed/pasted — then
-/// surface this device's own `code2` (text + QR, via `QRCodeImage`) so the
-/// user can relay it back to device A, verify the Short Authentication
-/// String out-of-band against the other device's screen, then pick a local
-/// master password to finish the ceremony and materialize a new vault
-/// seeded from the pairing.
+/// Device B's "pair-in" flow (R6, spec §6.5): scan device A's pairing QR
+/// code (or paste it), wait for A, compare the four words with A's screen,
+/// tap Match, then choose this device's master password to finish. The
+/// ceremony state lives in RvaultKit's `PairInModel`, which cancels (burns)
+/// on every mid-ceremony exit: Cancel, Don't Match, leaving this screen, or
+/// going to the background.
 private struct PairInView: View {
     var session: VaultSession
 
-    private enum Step {
-        case enterCode1
-        case confirmSAS(join: PairJoin, sas: String)
-        case enterPassword(join: PairJoin)
-    }
-
-    @State private var step: Step = .enterCode1
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var model = PairInModel()
     @State private var code1 = ""
-    @State private var errorMessage: String?
-    @State private var isWorking = false
     @State private var showingScanner = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            switch step {
-            case .enterCode1:
-                Text("Enter the pairing code shown on your other device, or scan its QR code.")
+            switch model.step {
+            case .enterCode, .done:
+                Text("On your other device, choose Add a Device, then scan the code it shows.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button {
+                    showingScanner = true
+                } label: {
+                    Label("Scan Pairing Code", systemImage: "qrcode.viewfinder")
+                        .frame(maxWidth: .infinity, minHeight: 30)
+                }
+                .buttonStyle(.borderedProminent)
+
+                Text("Can't scan? Paste the code shown on the other device.")
                     .font(.caption).foregroundStyle(.secondary)
                 TextField("Pairing code", text: $code1)
                     .textFieldStyle(.roundedBorder)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .disabled(isWorking)
-                    .onSubmit { joinWithCode1(code1) }
-
-                Button {
-                    showingScanner = true
-                } label: {
-                    Label("Scan QR Code", systemImage: "qrcode.viewfinder")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .disabled(isWorking)
-
-                Button("Continue") { joinWithCode1(code1) }
-                    .buttonStyle(.borderedProminent)
+                    .onSubmit { start(code1) }
+                Button("Continue") { start(code1) }
+                    .buttonStyle(.bordered)
                     .frame(maxWidth: .infinity)
-                    .disabled(isWorking || code1.isEmpty)
+                    .disabled(code1.isEmpty)
 
-            case .confirmSAS(let join, let sas):
-                Text("Show this code (or its QR) on the OTHER device — the one that started the invite:")
-                    .font(.callout)
-                QRCodeImage(text: join.code2)
-                    .frame(width: 180, height: 180)
+            case .joining:
+                Label("Waiting for the other device…", systemImage: "hourglass")
+                    .font(.callout).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity)
-                Text(join.code2)
-                    .font(.system(.body, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .center)
+                Button("Cancel", role: .cancel) { model.cancel() }
+                    .frame(maxWidth: .infinity)
 
-                Divider()
-
-                Text("Compare this code with the other device")
-                    .font(.subheadline)
-                // Shown VERBATIM — no truncation/reformatting, so a
-                // mismatch can never be mistaken for a match.
-                Text(sas)
-                    .font(.system(.title, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                Text("Only continue if the codes match exactly on both devices.")
+            case .compare(let join):
+                Text("Do these words match the other device?")
+                    .font(.headline)
+                Text(PairingCopy.compareHint)
                     .font(.caption).foregroundStyle(.secondary)
-                HStack {
-                    Button("Cancel", role: .cancel) {
-                        step = .enterCode1
-                        code1 = ""
+                PairingWordsView(words: join.words)
+                HStack(spacing: 12) {
+                    Button(role: .destructive) {
+                        model.cancel(message: PairingCopy.dontMatch)
+                    } label: {
+                        Text("Don't Match").frame(maxWidth: .infinity, minHeight: 30)
                     }
-                    Spacer()
-                    // Separate, explicit action from the SAS display above —
-                    // approval is never automatic.
-                    Button("Codes Match") { step = .enterPassword(join: join) }
-                        .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
+                    Button {
+                        model.confirmMatch()
+                    } label: {
+                        Text("Match").frame(maxWidth: .infinity, minHeight: 30)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(model.isWorking)
                 }
 
-            case .enterPassword(let join):
-                PairInPasswordView(session: session, join: join) { errorMessage = $0 }
+            case .matched(let join):
+                PairInPasswordView(session: session, join: join, model: model)
+                Button("Cancel", role: .cancel) { model.cancel() }
+                    .frame(maxWidth: .infinity)
             }
 
-            if let errorMessage {
+            if let errorMessage = model.errorMessage {
                 Text(errorMessage).font(.caption).foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+        }
+        .onDisappear { model.cancel() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active, model.isMidCeremony { model.cancel(message: PairingCopy.leftForeground) }
         }
         .sheet(isPresented: $showingScanner) {
             QRScannerSheet(
                 onCode: { text in
                     showingScanner = false
-                    code1 = text
-                    joinWithCode1(text)
+                    start(text)
                 },
                 onCancel: { showingScanner = false }
             )
         }
     }
 
-    private func joinWithCode1(_ code: String) {
-        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        errorMessage = nil
-        isWorking = true
-        Task {
-            defer { isWorking = false }
-            do {
-                let join = try PairJoin.join(code1: trimmed)
-                let sas = try await join.recomputeSAS()
-                step = .confirmSAS(join: join, sas: sas)
-            } catch {
-                errorMessage = "Couldn't join pairing (\(error))."
-            }
-        }
+    private func start(_ code: String) {
+        code1 = ""
+        model.join(code: code)
     }
 }
 
@@ -238,11 +273,12 @@ private struct PairInView: View {
 private struct PairInPasswordView: View {
     var session: VaultSession
     let join: PairJoin
-    var onError: (String) -> Void
+    var model: PairInModel
 
     @State private var password = ""
     @State private var confirm = ""
     @State private var isWorking = false
+    @State private var localError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -263,18 +299,22 @@ private struct PairInPasswordView: View {
                 .buttonStyle(.borderedProminent)
                 .frame(maxWidth: .infinity)
                 .disabled(isWorking || password.isEmpty || password != confirm)
+            if let localError {
+                Text(localError).font(.caption).foregroundStyle(.red)
+            }
         }
     }
 
     private func finish() {
         guard password == confirm else {
-            onError("The passwords don't match.")
+            localError = "The passwords don't match."
             return
         }
         guard PasswordPolicy.isLongEnough(password) else {
-            onError("Use at least 12 characters.")
+            localError = "Use at least 12 characters."
             return
         }
+        localError = nil
         isWorking = true
         let entered = password
         Task {
@@ -286,8 +326,9 @@ private struct PairInPasswordView: View {
                 // main item UI exists (Task 5) — finishing pairing already
                 // transitions `session.state` to `.unlocked` here.
                 _ = try await session.finishPairing(join, masterPassword: pw)
+                model.finished()
             } catch {
-                onError("Couldn't finish pairing (\(error)).")
+                model.finishFailed("Couldn't finish pairing. Start again on both devices.")
             }
         }
     }
@@ -315,7 +356,7 @@ private struct QRScannerSheet: View {
                         onUnavailable: { scannerFailed = true }
                     )
                     .overlay(alignment: .bottom) {
-                        Text("Point your camera at the pairing QR code")
+                        Text("Point your camera at the code on the other device")
                             .font(.footnote)
                             .padding(8)
                             .background(.thinMaterial, in: Capsule())
@@ -327,7 +368,7 @@ private struct QRScannerSheet: View {
                             .font(.callout)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
-                        TextField("Pairing code", text: $manualCode)
+                        TextField("Paste the pairing code", text: $manualCode)
                             .textFieldStyle(.roundedBorder)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()

@@ -13,7 +13,7 @@
 //! decrypt anything it stores.
 
 use crate::ratelimit::Limiters;
-use crate::store::{BlobStore, ServerError};
+use crate::store::{BlobStore, PairboxPut, ServerError};
 use axum::extract::{DefaultBodyLimit, MatchedPath, Path, Query, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -22,9 +22,9 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use ratchet_crypto::{Signature, VerifyingKey};
 use rvault_proto::{
-    authorize_device_bytes, bucket_create_bytes, pairing_deposit_bytes, pairing_fetch_bytes,
-    queue_deposit_bytes, queue_fetch_bytes, record_signing_bytes, revoke_device_bytes,
-    BucketCreate, Capability, DeviceEntry, PairingPayload, QueueDelta, Record, RevokeDevice,
+    authorize_device_bytes, bucket_create_bytes, queue_deposit_bytes, queue_fetch_bytes,
+    record_signing_bytes, revoke_device_bytes, BucketCreate, Capability, DeviceEntry, DeviceEpoch,
+    QueueDelta, Record, RevokeDevice,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -63,14 +63,16 @@ pub fn app(
         .route("/v1/bucket", post(create_bucket))
         .route("/v1/bucket/:cap/records", get(list_records))
         .route("/v1/bucket/:cap/records/:item_id", put(put_record))
+        .route("/v1/bucket/:cap/epoch", put(put_epoch))
+        .route("/v1/bucket/:cap/epochs", get(list_epochs))
         .route(
             "/v1/bucket/:cap/devices",
             get(list_devices).post(add_device),
         )
         .route("/v1/bucket/:cap/devices/:pubkey", delete(remove_device))
         .route(
-            "/v1/bucket/:cap/pair/:pubkey",
-            post(pair_deposit).get(pair_fetch),
+            "/v1/pairbox/:slot_hash/:slot",
+            put(pairbox_put).get(pairbox_get).delete(pairbox_delete),
         )
         .route(
             "/v1/bucket/:cap/queue/:pubkey",
@@ -126,6 +128,10 @@ enum AppError {
     InvalidSignature,
     /// The signature verified, but the signing device is not currently
     /// authorized to perform this action in this bucket.
+    /// 410: the pairbox ceremony hash is tombstoned (a burn happened).
+    /// Distinct from 404 so a client can tell "burned — start over" from
+    /// "not there yet".
+    Gone,
     Forbidden,
     /// A write was rejected because its `version` was not strictly greater
     /// than the existing stored version for that item.
@@ -149,6 +155,15 @@ enum AppError {
     /// (consistent with the other abuse-control limits in this module) and
     /// never includes the capability or the pending count.
     PairingBucketFull,
+    /// An epoch write failed validation (E4); carries the rule for the
+    /// 422 response.
+    EpochRejected(rvault_proto::EpochReject),
+    /// A pre-epoch device-list mutation arrived after genesis landed
+    /// (E4): device set changes must come in as epochs.
+    EpochRequired,
+    /// A different epoch claims the head's own id (E4); carries the
+    /// current head blob (hex) for the client's rebase flow.
+    EpochConflict(String),
     /// A record write was rejected because it would push its bucket over
     /// the configured per-bucket record-count or total-ciphertext-byte cap
     /// (disk-DoS bound). Like `PairingBucketFull`, this is an abuse-control
@@ -186,6 +201,11 @@ impl From<ServerError> for AppError {
             tracing::info!("queue deposit rejected: recipient queue at its cap");
             return AppError::QueueFull;
         }
+        match e {
+            ServerError::Forbidden => return AppError::Forbidden,
+            ServerError::EpochRejected(rule) => return AppError::EpochRejected(rule),
+            _ => {}
+        }
         // ServerError's Display is already safe to log (no secrets), but we
         // still never forward storage internals to the client — only a
         // generic message crosses the trust boundary.
@@ -196,19 +216,47 @@ impl From<ServerError> for AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let (status, message) = match self {
-            AppError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
-            AppError::InvalidSignature => (StatusCode::UNAUTHORIZED, "invalid signature"),
-            AppError::Forbidden => (StatusCode::FORBIDDEN, "not authorized"),
-            AppError::Conflict => (StatusCode::CONFLICT, "version conflict"),
-            AppError::VersionOutOfRange => (StatusCode::BAD_REQUEST, "version out of range"),
-            AppError::Storage => (StatusCode::INTERNAL_SERVER_ERROR, "storage error"),
-            AppError::NotFound => (StatusCode::NOT_FOUND, "not found"),
-            AppError::PairingBucketFull => (StatusCode::TOO_MANY_REQUESTS, "pairing bucket full"),
-            AppError::BucketStorageFull => {
-                (StatusCode::INSUFFICIENT_STORAGE, "bucket storage full")
+        // The epoch-conflict body carries the current head blob so the
+        // client's rebase flow has its input in one round trip.
+        if let AppError::EpochConflict(head_hex) = &self {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": "epoch conflict",
+                    "current_epoch_hex": head_hex,
+                })),
+            )
+                .into_response();
+        }
+        let (status, message): (StatusCode, String) = match self {
+            AppError::BadRequest(m) => (StatusCode::BAD_REQUEST, m.to_string()),
+            AppError::InvalidSignature => (StatusCode::UNAUTHORIZED, "invalid signature".into()),
+            AppError::Forbidden => (StatusCode::FORBIDDEN, "not authorized".into()),
+            AppError::Gone => (StatusCode::GONE, "pairing code burned".into()),
+            AppError::Conflict => (StatusCode::CONFLICT, "version conflict".into()),
+            AppError::VersionOutOfRange => (StatusCode::BAD_REQUEST, "version out of range".into()),
+            AppError::Storage => (StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()),
+            AppError::NotFound => (StatusCode::NOT_FOUND, "not found".into()),
+            AppError::PairingBucketFull => {
+                (StatusCode::TOO_MANY_REQUESTS, "pairing bucket full".into())
             }
-            AppError::QueueFull => (StatusCode::INSUFFICIENT_STORAGE, "recipient queue full"),
+            AppError::BucketStorageFull => (
+                StatusCode::INSUFFICIENT_STORAGE,
+                "bucket storage full".into(),
+            ),
+            AppError::QueueFull => (
+                StatusCode::INSUFFICIENT_STORAGE,
+                "recipient queue full".into(),
+            ),
+            AppError::EpochRejected(ref rule) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("epoch rejected: {rule}"),
+            ),
+            AppError::EpochRequired => (
+                StatusCode::CONFLICT,
+                "device list changes require an epoch (epoch_required)".into(),
+            ),
+            AppError::EpochConflict(_) => (StatusCode::CONFLICT, "epoch conflict".into()),
         };
         (status, Json(serde_json::json!({ "error": message }))).into_response()
     }
@@ -315,10 +363,82 @@ async fn put_record(
     if rec.version > i64::MAX as u64 {
         return Err(AppError::VersionOutOfRange);
     }
+    // Epoch records (0xFE) never take the plain LWW path post-E4: they
+    // go through the same validated, transactional epoch write as
+    // `PUT /epoch`, so a direct record write cannot bypass chain
+    // validation (the E4 enforcement point).
+    if rec.item_type_tag == rvault_proto::EPOCH_ITEM_TYPE_TAG {
+        let epoch: DeviceEpoch = bincode::deserialize(&rec.ct)
+            .map_err(|_| AppError::BadRequest("malformed epoch record"))?;
+        return finish_epoch_write(store.put_epoch_checked(&cap, &epoch)?);
+    }
     if !store.put_record_checked(&cap, &rec)? {
         return Err(AppError::Conflict);
     }
     Ok(StatusCode::OK)
+}
+
+/// Map the outcome of a validated epoch write onto the wire: applied and
+/// idempotent-retry both 200; a different epoch at the head's own id is
+/// a 409 carrying the CURRENT head blob (hex), which is exactly the
+/// input the client's stale-upload rebase (AutoRebasedOverPending)
+/// needs.
+fn finish_epoch_write(outcome: crate::epoch::PutEpochOutcome) -> Result<StatusCode, AppError> {
+    use crate::epoch::PutEpochOutcome;
+    match outcome {
+        PutEpochOutcome::Applied | PutEpochOutcome::AlreadyCurrent => Ok(StatusCode::OK),
+        PutEpochOutcome::Conflict(head_blob) => {
+            Err(AppError::EpochConflict(hex::encode(head_blob)))
+        }
+    }
+}
+
+/// `PUT /v1/bucket/{cap}/epoch` — commit a validated epoch (E4). All
+/// rules live in the store's single-transaction write; this handler only
+/// maps outcomes. Authorization of the signer is checked inside that
+/// transaction, against the stored state.
+async fn put_epoch(
+    State(store): State<AppState>,
+    Path(cap): Path<String>,
+    Json(epoch): Json<DeviceEpoch>,
+) -> Result<StatusCode, AppError> {
+    finish_epoch_write(store.put_epoch_checked(&Capability(cap), &epoch)?)
+}
+
+/// `GET /v1/bucket/{cap}/epochs?after=N` — the gap-healing read (E4):
+/// epochs after `after`, ascending, at most [`EPOCHS_PAGE`] per call. An
+/// old server answers 404 here (route missing), which is the client's
+/// signal to use the pre-E4 record path — and never anything else.
+async fn list_epochs(
+    State(store): State<AppState>,
+    Path(cap): Path<String>,
+    Query(q): Query<EpochsQuery>,
+) -> Result<Json<Vec<EpochRow>>, AppError> {
+    let rows = store
+        .epochs_after(&Capability(cap), q.after, EPOCHS_PAGE)?
+        .into_iter()
+        .map(|(epoch_id, blob)| EpochRow {
+            epoch_id,
+            blob_hex: hex::encode(blob),
+        })
+        .collect();
+    Ok(Json(rows))
+}
+
+/// Page size for [`list_epochs`]: epochs are small; 100 per call keeps a
+/// gap-heal cheap and bounded.
+const EPOCHS_PAGE: usize = 100;
+
+#[derive(Deserialize, Default)]
+struct EpochsQuery {
+    #[serde(default)]
+    after: u64,
+}
+
+#[derive(Serialize)]
+struct EpochRow {
+    epoch_id: u64,
+    blob_hex: String,
 }
 
 /// `GET /v1/bucket/{cap}/devices` — list authorized devices (cap bearer).
@@ -358,6 +478,11 @@ async fn add_device(
     let cap = Capability(cap);
     if !store.is_authorized(&cap, &entry.authorized_by)? {
         return Err(AppError::Forbidden);
+    }
+    // Post-genesis the device list only changes through epochs (E4): a
+    // direct add would fork the materialized set from the epoch chain.
+    if store.epoch_head(&cap)?.is_some() {
+        return Err(AppError::EpochRequired);
     }
     if !store.add_device_checked(&cap, &entry)? {
         return Err(AppError::Conflict);
@@ -407,79 +532,208 @@ async fn remove_device(
     if !store.is_authorized(&cap, &req.authorized_by)? {
         return Err(AppError::Forbidden);
     }
+    // Post-genesis removals happen through epochs too (E4).
+    if store.epoch_head(&cap)?.is_some() {
+        return Err(AppError::EpochRequired);
+    }
     if !store.remove_device_checked(&cap, &target, req.op_counter)? {
         return Err(AppError::Conflict);
     }
     Ok(StatusCode::OK)
 }
 
-/// `POST /v1/bucket/{cap}/pair/{recipient_pub}` — deposit an opaque,
-/// one-time X3DH-pairing payload for a specific device (C2 Task 3; see
-/// `rvault_proto::PairingPayload`'s docs for what's actually inside — never
-/// interpretable by this server).
-///
-/// Order of checks mirrors every other write in this module: (1) the path
-/// pubkey matches the body's `recipient_pub`; (2) `payload.sig` verifies as
-/// an Ed25519 signature by `payload.depositor_pub` over
-/// [`pairing_deposit_bytes`]; (3) `payload.depositor_pub` is currently
-/// authorized in `cap`'s bucket — a bare capability holder with no signing
-/// key for an authorized device cannot overwrite a pending payload.
-async fn pair_deposit(
-    State(store): State<AppState>,
-    Path((cap, pubkey_hex)): Path<(String, String)>,
-    Json(payload): Json<PairingPayload>,
-) -> Result<StatusCode, AppError> {
-    let recipient = decode_pubkey_hex(&pubkey_hex)?;
-    if payload.recipient_pub != recipient {
-        return Err(AppError::BadRequest("recipient pubkey mismatch"));
-    }
-    verify_signature(
-        &payload.depositor_pub,
-        &pairing_deposit_bytes(&cap, &payload),
-        &payload.sig,
-    )?;
+// ---------------------------------------------------------------------------
+// R6 pairbox (spec §6.5): the token-keyed pairing mailbox. The slot is
+// addressed by `H(token)` (SHA-256 of the 128-bit pairing token, hex in
+// the path) — the raw token never crosses the wire, so neither the
+// database nor any log can hold a value that appears in code1 (the
+// redacted access log records only the route pattern regardless). Slots:
+// `join` (B→A), `reveal` (A→B), `match` (B→A), `deposit` (A→B). One write
+// per slot; DELETE only by the slot's writer; every payload is opaque to
+// this server. The deposit slot additionally binds the depositor's bucket
+// and gates its fetch on the JOIN writer's key.
+// ---------------------------------------------------------------------------
 
-    let cap = Capability(cap);
-    if !store.is_authorized(&cap, &payload.depositor_pub)? {
-        return Err(AppError::Forbidden);
-    }
-    store.pair_deposit(&cap, &payload)?;
-    Ok(StatusCode::CREATED)
+const PAIRBOX_SLOTS: [&str; 4] = ["join", "reveal", "match", "deposit"];
+/// Pairbox payloads are small (a signed join, a bundle reveal, a match
+/// confirmation, or a vault-key deposit); 8 KiB is generous headroom.
+const PAIRBOX_MAX_BODY: usize = 8 * 1024;
+
+#[derive(Deserialize)]
+struct PairboxWrite {
+    writer_pub: String,
+    body: String,
+    sig: String,
+    /// Required for the `deposit` slot only: the capability the depositor
+    /// proves authorization for (mirrors the old `/pair` route's rule).
+    bucket: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct PairFetchQuery {
+struct PairboxDelete {
+    writer_pub: String,
     sig: String,
 }
 
-/// `GET /v1/bucket/{cap}/pair/{self_pub}?sig=<hex>` — fetch AND CONSUME the
-/// one-time pairing payload addressed to `self_pub`.
-///
-/// Requires a valid Ed25519 signature by `self_pub` over
-/// [`pairing_fetch_bytes`] — proof the caller actually holds `self_pub`'s
-/// private key, not merely the bucket capability, which closes the race
-/// where any capability holder could otherwise fetch (and thereby consume)
-/// a payload meant for a different device before its rightful recipient
-/// does — AND that `self_pub` is currently authorized in the bucket (it
-/// will be: `pair_approve` authorizes the recipient device before
-/// depositing, see `rvault_core::pair`). Returns 404 if nothing is pending
-/// (never deposited, or already consumed by an earlier fetch).
-async fn pair_fetch(
-    State(store): State<AppState>,
-    Path((cap, pubkey_hex)): Path<(String, String)>,
-    Query(q): Query<PairFetchQuery>,
-) -> Result<Json<PairingPayload>, AppError> {
-    let self_pub = decode_pubkey_hex(&pubkey_hex)?;
-    let sig = hex::decode(&q.sig).map_err(|_| AppError::BadRequest("malformed signature"))?;
-    verify_signature(&self_pub, &pairing_fetch_bytes(&cap, &self_pub), &sig)?;
+#[derive(Deserialize)]
+struct PairboxFetchQuery {
+    /// Required for the `deposit` slot: the fetcher's (device B's) public
+    /// key and its signature over `pairbox_fetch_bytes`. (The wire name is
+    /// `pub`; `pub` is a Rust keyword.)
+    #[serde(rename = "pub")]
+    pub_key: Option<String>,
+    sig: Option<String>,
+}
 
-    let cap = Capability(cap);
-    if !store.is_authorized(&cap, &self_pub)? {
-        return Err(AppError::Forbidden);
+fn decode_slot_hash(h: &str) -> Result<[u8; 32], AppError> {
+    let bytes = hex::decode(h).map_err(|_| AppError::BadRequest("malformed slot hash"))?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| AppError::BadRequest("malformed slot hash"))?;
+    Ok(arr)
+}
+
+fn decode_hex_field(s: &str, what: &'static str) -> Result<Vec<u8>, AppError> {
+    hex::decode(s).map_err(|_| {
+        AppError::BadRequest(match what {
+            "writer pubkey" => "malformed writer pubkey",
+            "fetcher pubkey" => "malformed fetcher pubkey",
+            "signature" => "malformed signature",
+            _ => "malformed body",
+        })
+    })
+}
+
+/// `PUT /v1/pairbox/{slot_hash}/{slot}` — write a pairbox slot. Signature
+/// over `pairbox_write_bytes` by `writer_pub` is verified FIRST (mirrors
+/// every mutating endpoint); the one-write rule and the global slot cap
+/// are enforced atomically by the store.
+async fn pairbox_put(
+    State(store): State<AppState>,
+    Path((slot_hash, slot)): Path<(String, String)>,
+    Json(w): Json<PairboxWrite>,
+) -> Result<StatusCode, AppError> {
+    let hash = decode_slot_hash(&slot_hash)?;
+    if !PAIRBOX_SLOTS.contains(&slot.as_str()) {
+        return Err(AppError::NotFound);
     }
-    match store.pair_fetch_consume(&cap, &self_pub)? {
-        Some(payload) => Ok(Json(payload)),
-        None => Err(AppError::NotFound),
+    let writer: [u8; 32] = decode_hex_field(&w.writer_pub, "writer pubkey")?
+        .try_into()
+        .map_err(|_| AppError::BadRequest("malformed writer pubkey"))?;
+    let body = decode_hex_field(&w.body, "body")?;
+    if body.len() > PAIRBOX_MAX_BODY {
+        return Err(AppError::BadRequest("pairbox body too large"));
+    }
+    let sig = decode_hex_field(&w.sig, "signature")?;
+    verify_signature(
+        &writer,
+        &rvault_proto::pairbox_write_bytes(&hash, &slot, &writer, &body),
+        &sig,
+    )?;
+
+    // The deposit slot binds the depositor's bucket: the depositor must be
+    // an authorized device of that bucket (same rule as the old /pair
+    // route), so the later fetch can re-verify the recipient against it.
+    let bucket = if slot == "deposit" {
+        let cap = w
+            .bucket
+            .clone()
+            .ok_or(AppError::BadRequest("deposit requires a bucket"))?;
+        if !store.is_authorized(&Capability(cap.clone()), &writer)? {
+            return Err(AppError::Forbidden);
+        }
+        Some(cap)
+    } else {
+        if w.bucket.is_some() {
+            return Err(AppError::BadRequest("bucket only on the deposit slot"));
+        }
+        None
+    };
+
+    match store.pairbox_put(&slot_hash, &slot, &writer, &body, &sig, bucket.as_deref())? {
+        PairboxPut::Created => Ok(StatusCode::CREATED),
+        PairboxPut::Idempotent => Ok(StatusCode::OK),
+        PairboxPut::Conflict => Err(AppError::Conflict),
+        PairboxPut::Burned => Err(AppError::Gone),
+    }
+}
+
+/// `GET /v1/pairbox/{slot_hash}/{slot}` — read a slot. `join`, `reveal`
+/// and `match` are open to anyone holding the token hash (their contents
+/// are public keys and signatures). `deposit` is gated: the fetcher must
+/// sign `pairbox_fetch_bytes` with the JOIN slot's writer key (device B)
+/// and be authorized in the deposit's bucket — a code1-holder who never
+/// completed the ceremony cannot read the vault-key ciphertext.
+async fn pairbox_get(
+    State(store): State<AppState>,
+    Path((slot_hash, slot)): Path<(String, String)>,
+    Query(q): Query<PairboxFetchQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let hash = decode_slot_hash(&slot_hash)?;
+    if !PAIRBOX_SLOTS.contains(&slot.as_str()) {
+        return Err(AppError::NotFound);
+    }
+    let row = store
+        .pairbox_get(&slot_hash, &slot)?
+        .ok_or(AppError::NotFound)?;
+    if slot == "deposit" {
+        let fetcher_hex = q
+            .pub_key
+            .ok_or(AppError::BadRequest("deposit fetch needs pub"))?;
+        let fetcher: [u8; 32] = decode_hex_field(&fetcher_hex, "fetcher pubkey")?
+            .try_into()
+            .map_err(|_| AppError::BadRequest("malformed fetcher pubkey"))?;
+        let sig_hex = q
+            .sig
+            .ok_or(AppError::BadRequest("deposit fetch needs sig"))?;
+        let sig = decode_hex_field(&sig_hex, "signature")?;
+        verify_signature(
+            &fetcher,
+            &rvault_proto::pairbox_fetch_bytes(&hash, &fetcher),
+            &sig,
+        )?;
+        let join = store
+            .pairbox_get(&slot_hash, "join")?
+            .ok_or(AppError::NotFound)?;
+        if join.writer_pub != fetcher {
+            return Err(AppError::Forbidden);
+        }
+        let bucket = row.bucket.clone().ok_or(AppError::NotFound)?;
+        if !store.is_authorized(&Capability(bucket), &fetcher)? {
+            return Err(AppError::Forbidden);
+        }
+    }
+    Ok(Json(serde_json::json!({
+        "writer_pub": hex::encode(row.writer_pub),
+        "body": hex::encode(row.body),
+        "sig": hex::encode(row.sig),
+    })))
+}
+
+/// `DELETE /v1/pairbox/{slot_hash}/{slot}` — delete a slot, only by its
+/// writer (signature over `pairbox_delete_bytes`, and the row's writer
+/// must match), so a code1-holder can't wipe the other side's slots.
+async fn pairbox_delete(
+    State(store): State<AppState>,
+    Path((slot_hash, slot)): Path<(String, String)>,
+    Json(d): Json<PairboxDelete>,
+) -> Result<StatusCode, AppError> {
+    let hash = decode_slot_hash(&slot_hash)?;
+    if !PAIRBOX_SLOTS.contains(&slot.as_str()) {
+        return Err(AppError::NotFound);
+    }
+    let writer: [u8; 32] = decode_hex_field(&d.writer_pub, "writer pubkey")?
+        .try_into()
+        .map_err(|_| AppError::BadRequest("malformed writer pubkey"))?;
+    let sig = decode_hex_field(&d.sig, "signature")?;
+    verify_signature(
+        &writer,
+        &rvault_proto::pairbox_delete_bytes(&hash, &slot, &writer),
+        &sig,
+    )?;
+    match store.pairbox_delete(&slot_hash, &slot, &writer)? {
+        true => Ok(StatusCode::NO_CONTENT),
+        false => Err(AppError::NotFound),
     }
 }
 
@@ -493,7 +747,7 @@ struct QueueDeposited {
 /// blind server relay queue). The server has no ratchet state and never
 /// interprets `ct` — it is opaque ciphertext produced entirely client-side.
 ///
-/// Order of checks mirrors [`pair_deposit`] EXACTLY: (1) the path pubkey
+/// Order of checks mirrors the old pair-deposit rule EXACTLY: (1) the path pubkey
 /// matches the body's `recipient_pub`; (2) `delta.sig` verifies as an
 /// Ed25519 signature by `delta.sender_pub` over [`queue_deposit_bytes`];
 /// (3) `delta.sender_pub` is currently authorized in `cap`'s bucket — a bare
@@ -553,8 +807,8 @@ struct QueueFetchQuery {
 /// Requires a valid Ed25519 signature by `self_pub` over
 /// [`queue_fetch_bytes`] — proof the caller actually holds `self_pub`'s
 /// private key, not merely the bucket capability, the same "read requires
-/// proof-of-key" rule as [`pair_fetch`] — AND that `self_pub` is currently
-/// authorized in the bucket. Unlike [`pair_fetch`], this never consumes:
+/// proof-of-key" rule as the old pair-fetch rule — AND that `self_pub` is currently
+/// authorized in the bucket. Unlike the old pair-fetch rule, this never consumes:
 /// deltas remain listable (subject to TTL expiry) across repeated fetches,
 /// so the recipient's own `since` cursor — not server-side deletion — is
 /// what drives incremental pull. An unknown/empty queue yields an empty
@@ -650,6 +904,314 @@ mod tests {
             sig: Vec::new(), // filled in by the caller after signing
             seq: 0,          // server-authoritative: overwritten on store
         }
+    }
+
+    /// Build and sign a well-formed epoch for route tests.
+    fn signed_epoch(
+        cap: &str,
+        id: u64,
+        pred: Option<&DeviceEpoch>,
+        devices: Vec<[u8; 32]>,
+        admins: Vec<[u8; 32]>,
+        signer: &IdentityKey,
+    ) -> DeviceEpoch {
+        use ratchet_crypto::Signer;
+        let mut e = DeviceEpoch {
+            epoch_id: id,
+            predecessor_hash: pred
+                .map(|p| rvault_proto::device_epoch_hash(cap, p))
+                .unwrap_or([0u8; 32]),
+            devices,
+            admins,
+            labels: Vec::new(),
+            flags: 0,
+            op_counter: id,
+            signer_pub: signer.verifying_key.to_bytes(),
+            sig: vec![],
+        };
+        e.labels = e
+            .devices
+            .iter()
+            .map(|pk| {
+                (
+                    *pk,
+                    rvault_proto::SealedLabel {
+                        key_tag: [1; 4],
+                        nonce: [2; 12],
+                        ct: [3; 80],
+                    },
+                )
+            })
+            .collect();
+        e.sig = signer
+            .sign(&rvault_proto::epoch_signing_bytes(cap, &e))
+            .to_vec();
+        e
+    }
+
+    #[tokio::test]
+    async fn epoch_put_get_and_device_list_lockout() {
+        let (_dir, router) = test_app();
+        let (device, device_pub, cap) = create_test_bucket(&router).await;
+
+        // PUT the genesis through the route: 200.
+        let g = signed_epoch(&cap, 1, None, vec![device_pub], vec![device_pub], &device);
+        let resp = router
+            .clone()
+            .oneshot(json_request("PUT", &format!("/v1/bucket/{cap}/epoch"), &g))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        // Idempotent retry: also 200.
+        let resp = router
+            .clone()
+            .oneshot(json_request("PUT", &format!("/v1/bucket/{cap}/epoch"), &g))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        // GET /epochs returns it.
+        let resp = router
+            .clone()
+            .oneshot(json_request(
+                "GET",
+                &format!("/v1/bucket/{cap}/epochs?after=0"),
+                &serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body.as_array().unwrap().len(), 1);
+        // Post-genesis, direct device-list mutations are refused.
+        let stranger = IdentityKey::generate();
+        let entry = DeviceEntry {
+            device_pub: stranger.verifying_key.to_bytes(),
+            authorized_by: device_pub,
+            auth_sig: device
+                .sign(&rvault_proto::authorize_device_bytes(
+                    &cap,
+                    &stranger.verifying_key.to_bytes(),
+                    1,
+                ))
+                .to_vec(),
+            op_counter: 1,
+        };
+        let resp = router
+            .clone()
+            .oneshot(json_request(
+                "POST",
+                &format!("/v1/bucket/{cap}/devices"),
+                &entry,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        // A successor signed by a device not in the epoch's set is
+        // forbidden, not validated.
+        let rogue = signed_epoch(
+            &cap,
+            2,
+            Some(&g),
+            vec![device_pub],
+            vec![device_pub],
+            &stranger,
+        );
+        let resp = router
+            .oneshot(json_request(
+                "PUT",
+                &format!("/v1/bucket/{cap}/epoch"),
+                &rogue,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn a_non_increasing_record_version_is_a_409_not_an_overwrite() {
+        // The update/delete conflict model leans on this: the server
+        // refuses a stale write with 409 so the losing device's client
+        // can adopt the winner and keep its own edit as a conflict copy
+        // (a silent overwrite would drop a concurrent edit).
+        let (_dir, router) = test_app();
+        let (device, device_pub, cap) = create_test_bucket(&router).await;
+        let sign_rec = |rec: &mut Record| {
+            use ratchet_crypto::Signer;
+            rec.sig = device.sign(&record_signing_bytes(&cap, rec)).to_vec();
+        };
+        let mut rec = sample_record("item-1", 5, device_pub);
+        sign_rec(&mut rec);
+        let resp = router
+            .clone()
+            .oneshot(json_request(
+                "PUT",
+                &format!("/v1/bucket/{cap}/records/item-1"),
+                &rec,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        // Equal version: 409, and the stored record is untouched.
+        let mut stale = sample_record("item-1", 5, device_pub);
+        stale.ct = vec![9, 9, 9];
+        sign_rec(&mut stale);
+        let resp = router
+            .clone()
+            .oneshot(json_request(
+                "PUT",
+                &format!("/v1/bucket/{cap}/records/item-1"),
+                &stale,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        // Lower version: also 409.
+        let mut older = sample_record("item-1", 4, device_pub);
+        sign_rec(&mut older);
+        let resp = router
+            .clone()
+            .oneshot(json_request(
+                "PUT",
+                &format!("/v1/bucket/{cap}/records/item-1"),
+                &older,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let resp = router
+            .oneshot(json_request(
+                "GET",
+                &format!("/v1/bucket/{cap}/records?since=0"),
+                &serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        let body = body_json(resp).await;
+        let rows = body.as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["version"].as_u64().unwrap(), 5);
+        assert_eq!(
+            rows[0]["ct"].as_array().unwrap().len(),
+            5,
+            "the original record stands"
+        );
+    }
+
+    #[tokio::test]
+    async fn epochs_endpoint_pages_at_one_hundred_rows() {
+        // The client fetches ALL rows by paging until a short page comes
+        // back (its fork check needs the true head, not a mid-page row).
+        // This pins the page size the client's loop assumes.
+        let (_dir, router) = test_app();
+        let (device, device_pub, cap) = create_test_bucket(&router).await;
+        let mut prev: Option<DeviceEpoch> = None;
+        for i in 1..=101u64 {
+            let e = signed_epoch(
+                &cap,
+                i,
+                prev.as_ref(),
+                vec![device_pub],
+                vec![device_pub],
+                &device,
+            );
+            let resp = router
+                .clone()
+                .oneshot(json_request("PUT", &format!("/v1/bucket/{cap}/epoch"), &e))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "epoch {i} must land");
+            prev = Some(e);
+        }
+        // Page 1: exactly 100 rows, ids 1..=100.
+        let resp = router
+            .clone()
+            .oneshot(json_request(
+                "GET",
+                &format!("/v1/bucket/{cap}/epochs?after=0"),
+                &serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        let page1 = body_json(resp).await;
+        assert_eq!(page1.as_array().unwrap().len(), 100);
+        assert_eq!(page1[0]["epoch_id"].as_u64().unwrap(), 1);
+        assert_eq!(page1[99]["epoch_id"].as_u64().unwrap(), 100);
+        // Page 2: the short page that ends the client's loop.
+        let resp = router
+            .oneshot(json_request(
+                "GET",
+                &format!("/v1/bucket/{cap}/epochs?after=100"),
+                &serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        let page2 = body_json(resp).await;
+        assert_eq!(page2.as_array().unwrap().len(), 1);
+        assert_eq!(page2[0]["epoch_id"].as_u64().unwrap(), 101);
+    }
+
+    #[tokio::test]
+    async fn a_0xfe_record_write_is_routed_through_epoch_validation() {
+        let (_dir, router) = test_app();
+        let (device, device_pub, cap) = create_test_bucket(&router).await;
+        let g = signed_epoch(&cap, 1, None, vec![device_pub], vec![device_pub], &device);
+        use ratchet_crypto::Signer;
+        let mut rec = sample_record("__rvault_epoch__", 1, device_pub);
+        rec.item_type_tag = rvault_proto::EPOCH_ITEM_TYPE_TAG;
+        rec.ct = bincode::serialize(&g).unwrap();
+        rec.sig = device.sign(&record_signing_bytes(&cap, &rec)).to_vec();
+        let resp = router
+            .clone()
+            .oneshot(json_request(
+                "PUT",
+                &format!("/v1/bucket/{cap}/records/__rvault_epoch__"),
+                &rec,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "genesis via the record path lands"
+        );
+        // And it populated the epochs table + head, exactly like PUT /epoch.
+        let resp = router
+            .clone()
+            .oneshot(json_request(
+                "GET",
+                &format!("/v1/bucket/{cap}/epochs?after=0"),
+                &serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        let body = body_json(resp).await;
+        assert_eq!(body.as_array().unwrap().len(), 1);
+        // A forged-chain successor via the record path is rejected, not stored.
+        let mut bad = signed_epoch(
+            &cap,
+            2,
+            Some(&g),
+            vec![device_pub],
+            vec![device_pub],
+            &device,
+        );
+        bad.predecessor_hash = [9u8; 32];
+        bad.sig = device
+            .sign(&rvault_proto::epoch_signing_bytes(&cap, &bad))
+            .to_vec();
+        let mut rec2 = sample_record("__rvault_epoch__", 2, device_pub);
+        rec2.item_type_tag = rvault_proto::EPOCH_ITEM_TYPE_TAG;
+        rec2.ct = bincode::serialize(&bad).unwrap();
+        rec2.sig = device.sign(&record_signing_bytes(&cap, &rec2)).to_vec();
+        let resp = router
+            .oneshot(json_request(
+                "PUT",
+                &format!("/v1/bucket/{cap}/records/__rvault_epoch__"),
+                &rec2,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     #[tokio::test]
@@ -1365,244 +1927,320 @@ mod tests {
         assert_eq!(good_resp.status(), StatusCode::CREATED);
     }
 
-    fn pairing_payload(recipient_pub: [u8; 32], depositor_pub: [u8; 32]) -> PairingPayload {
-        PairingPayload {
-            recipient_pub,
-            nonce: [3u8; 12],
-            ct: vec![9, 9, 9, 9],
-            depositor_pub,
-            sig: Vec::new(), // filled in by the caller after signing
+    // ---- R6 pairbox routes (spec §6.5) ----
+
+    async fn pairbox_put_json(
+        router: &Router,
+        h: &str,
+        slot: &str,
+        key: &IdentityKey,
+        body: &[u8],
+        bucket: Option<&str>,
+    ) -> axum::http::Response<axum::body::Body> {
+        let hash_bytes: [u8; 32] = hex::decode(h).unwrap().try_into().unwrap();
+        let pub_key = key.verifying_key.to_bytes();
+        let sig = key.sign(&rvault_proto::pairbox_write_bytes(
+            &hash_bytes,
+            slot,
+            &pub_key,
+            body,
+        ));
+        let mut json = serde_json::json!({
+            "writer_pub": hex::encode(pub_key),
+            "body": hex::encode(body),
+            "sig": hex::encode(sig),
+        });
+        if let Some(cap) = bucket {
+            json["bucket"] = serde_json::Value::String(cap.to_string());
         }
+        router
+            .clone()
+            .oneshot(json_request(
+                "PUT",
+                &format!("/v1/pairbox/{h}/{slot}"),
+                &json,
+            ))
+            .await
+            .unwrap()
+    }
+
+    async fn pairbox_get_json(
+        router: &Router,
+        h: &str,
+        slot: &str,
+    ) -> axum::http::Response<axum::body::Body> {
+        router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri(format!("/v1/pairbox/{h}/{slot}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
-    async fn pair_deposit_by_an_authorized_device_then_fetch_by_recipient_round_trips_and_consumes()
-    {
+    async fn pairbox_write_get_delete_round_trips() {
+        let (_dir, router) = test_app();
+        let key = IdentityKey::generate();
+        let h = hex::encode([9u8; 32]);
+        let resp = pairbox_put_json(&router, &h, "join", &key, b"hello-join", None).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let got = pairbox_get_json(&router, &h, "join").await;
+        assert_eq!(got.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(got.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            hex::decode(v["body"].as_str().unwrap()).unwrap(),
+            b"hello-join"
+        );
+
+        // DELETE by the writer works
+        let hash_bytes: [u8; 32] = hex::decode(&h).unwrap().try_into().unwrap();
+        let pub_key = key.verifying_key.to_bytes();
+        let del_sig = key.sign(&rvault_proto::pairbox_delete_bytes(
+            &hash_bytes,
+            "join",
+            &pub_key,
+        ));
+        let del = router
+            .clone()
+            .oneshot(json_request(
+                "DELETE",
+                &format!("/v1/pairbox/{h}/join"),
+                &serde_json::json!({
+                    "writer_pub": hex::encode(pub_key),
+                    "sig": hex::encode(del_sig),
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(del.status(), StatusCode::NO_CONTENT);
+        let got = pairbox_get_json(&router, &h, "join").await;
+        assert_eq!(got.status(), StatusCode::NOT_FOUND);
+
+        // R6 (Thomas's review): the delete tombstoned the ceremony
+        // hash — a fresh write under it is refused with 410 Gone, typed
+        // so the client can tell "burned" from "not there yet".
+        let reburn = pairbox_put_json(&router, &h, "join", &key, b"hello-join", None).await;
+        assert_eq!(reburn.status(), StatusCode::GONE);
+    }
+
+    /// The one-write rule: an identical rewrite is idempotent (client
+    /// retries after a network failure must succeed); different content is
+    /// a 409. Pin: dropping the one-write check greens this.
+    #[tokio::test]
+    async fn a_conflicting_pairbox_overwrite_is_rejected_but_an_identical_replay_is_idempotent() {
+        let (_dir, router) = test_app();
+        let key = IdentityKey::generate();
+        let h = hex::encode([10u8; 32]);
+        assert_eq!(
+            pairbox_put_json(&router, &h, "join", &key, b"v1", None)
+                .await
+                .status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            pairbox_put_json(&router, &h, "join", &key, b"v1", None)
+                .await
+                .status(),
+            StatusCode::OK,
+            "identical replay must be idempotent"
+        );
+        assert_eq!(
+            pairbox_put_json(&router, &h, "join", &key, b"different", None)
+                .await
+                .status(),
+            StatusCode::CONFLICT,
+            "different content on the same slot must be refused"
+        );
+    }
+
+    /// Only the slot's writer may delete it (Thomas's pairbox point): a
+    /// different key's delete is refused and the row survives.
+    #[tokio::test]
+    async fn a_pairbox_slot_delete_by_a_non_writer_is_rejected() {
+        let (_dir, router) = test_app();
+        let writer = IdentityKey::generate();
+        let stranger = IdentityKey::generate();
+        let h = hex::encode([11u8; 32]);
+        pairbox_put_json(&router, &h, "join", &writer, b"payload", None).await;
+        let hash_bytes: [u8; 32] = hex::decode(&h).unwrap().try_into().unwrap();
+        let stranger_pub = stranger.verifying_key.to_bytes();
+        let sig = stranger.sign(&rvault_proto::pairbox_delete_bytes(
+            &hash_bytes,
+            "join",
+            &stranger_pub,
+        ));
+        let del = router
+            .clone()
+            .oneshot(json_request(
+                "DELETE",
+                &format!("/v1/pairbox/{h}/join"),
+                &serde_json::json!({
+                    "writer_pub": hex::encode(stranger_pub),
+                    "sig": hex::encode(sig),
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(del.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            pairbox_get_json(&router, &h, "join").await.status(),
+            StatusCode::OK
+        );
+    }
+
+    /// The deposit slot is gated: unsigned fetch → 400; a fetcher who is
+    /// not the join writer → 403; the join writer (authorized in the
+    /// bucket) → 200.
+    #[tokio::test]
+    async fn the_deposit_slot_fetch_requires_the_join_writers_key() {
         let (_dir, router) = test_app();
         let (owner, owner_pub, cap) = create_test_bucket(&router).await;
-
-        // The recipient device must already be authorized (as it would be,
-        // by the time A deposits — A's `pair_approve` authorizes B first).
-        let recipient = IdentityKey::generate();
-        let recipient_pub = recipient.verifying_key.to_bytes();
-        let add_entry = DeviceEntry {
-            device_pub: recipient_pub,
-            authorized_by: owner_pub,
+        let b = IdentityKey::generate();
+        let b_pub = b.verifying_key.to_bytes();
+        // B must be authorized in the bucket (pair_approve authorizes
+        // before depositing) — register via the device-chain op.
+        let entry = DeviceEntry {
+            device_pub: b_pub,
+            authorized_by: owner.verifying_key.to_bytes(),
             auth_sig: owner
-                .sign(&authorize_device_bytes(&cap, &recipient_pub, 1))
+                .sign(&authorize_device_bytes(&cap, &b_pub, 1))
                 .to_vec(),
             op_counter: 1,
         };
-        let add_resp = router
+        let resp = router
             .clone()
             .oneshot(json_request(
                 "POST",
                 &format!("/v1/bucket/{cap}/devices"),
-                &add_entry,
+                &entry,
             ))
             .await
             .unwrap();
-        assert_eq!(add_resp.status(), StatusCode::CREATED);
+        assert_eq!(resp.status(), StatusCode::CREATED);
 
-        let mut payload = pairing_payload(recipient_pub, owner_pub);
-        payload.sig = owner.sign(&pairing_deposit_bytes(&cap, &payload)).to_vec();
-        let recipient_hex = hex::encode(recipient_pub);
-        let deposit_resp = router
+        let h = hex::encode([12u8; 32]);
+        // B's join first (the deposit fetch cross-checks its writer)
+        pairbox_put_json(&router, &h, "join", &b, b"join-body", None).await;
+        // A's deposit
+        assert_eq!(
+            pairbox_put_json(
+                &router,
+                &h,
+                "deposit",
+                &owner,
+                b"secret-deposit",
+                Some(&cap)
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+
+        // unsigned → 400
+        assert_eq!(
+            pairbox_get_json(&router, &h, "deposit").await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        // wrong key (owner is not the join writer) → 403
+        let hash_bytes: [u8; 32] = hex::decode(&h).unwrap().try_into().unwrap();
+        let wrong_sig =
+            hex::encode(owner.sign(&rvault_proto::pairbox_fetch_bytes(&hash_bytes, &owner_pub)));
+        let wrong = router
             .clone()
-            .oneshot(json_request(
-                "POST",
-                &format!("/v1/bucket/{cap}/pair/{recipient_hex}"),
-                &payload,
-            ))
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/v1/pairbox/{h}/deposit?pub={}&sig={wrong_sig}",
+                        hex::encode(owner_pub)
+                    ))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
-        assert_eq!(deposit_resp.status(), StatusCode::CREATED);
-
-        let fetch_sig = hex::encode(recipient.sign(&pairing_fetch_bytes(&cap, &recipient_pub)));
-        let fetch_req = Request::builder()
-            .method("GET")
-            .uri(format!(
-                "/v1/bucket/{cap}/pair/{recipient_hex}?sig={fetch_sig}"
-            ))
-            .body(Body::empty())
+        assert_eq!(wrong.status(), StatusCode::FORBIDDEN);
+        // the join writer → 200
+        let ok_sig = hex::encode(b.sign(&rvault_proto::pairbox_fetch_bytes(&hash_bytes, &b_pub)));
+        let ok = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/v1/pairbox/{h}/deposit?pub={}&sig={ok_sig}",
+                        hex::encode(b_pub)
+                    ))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
             .unwrap();
-        let fetch_resp = router.clone().oneshot(fetch_req).await.unwrap();
-        assert_eq!(fetch_resp.status(), StatusCode::OK);
-        let bytes = fetch_resp.into_body().collect().await.unwrap().to_bytes();
-        let fetched: PairingPayload = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(fetched.ct, payload.ct);
-
-        // One-time: a second fetch with an equally valid signature finds
-        // nothing, because the payload was already consumed.
-        let fetch_req2 = Request::builder()
-            .method("GET")
-            .uri(format!(
-                "/v1/bucket/{cap}/pair/{recipient_hex}?sig={fetch_sig}"
-            ))
-            .body(Body::empty())
-            .unwrap();
-        let fetch_resp2 = router.oneshot(fetch_req2).await.unwrap();
-        assert_eq!(fetch_resp2.status(), StatusCode::NOT_FOUND);
+        assert_eq!(ok.status(), StatusCode::OK);
     }
 
+    /// A deposit PUT without a bucket is refused, and a bucket on any
+    /// other slot is refused — the binding exists only where the fetch
+    /// gate needs it.
     #[tokio::test]
-    async fn pair_deposit_signed_by_an_unauthorized_device_is_rejected() {
+    async fn the_deposit_slot_requires_a_bucket_and_others_refuse_one() {
+        let (_dir, router) = test_app();
+        let key = IdentityKey::generate();
+        let h = hex::encode([13u8; 32]);
+        assert_eq!(
+            pairbox_put_json(&router, &h, "deposit", &key, b"x", None)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            pairbox_put_json(&router, &h, "join", &key, b"x", Some("some-cap"))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    /// A deposit by a device not authorized in the named bucket is refused
+    /// (the old /pair route's depositor rule, preserved).
+    #[tokio::test]
+    async fn a_deposit_by_an_unauthorized_device_is_forbidden() {
         let (_dir, router) = test_app();
         let (_owner, _owner_pub, cap) = create_test_bucket(&router).await;
-
-        let outsider = IdentityKey::generate();
-        let outsider_pub = outsider.verifying_key.to_bytes();
-        let recipient_pub = [0xAAu8; 32];
-
-        let mut payload = pairing_payload(recipient_pub, outsider_pub);
-        payload.sig = outsider
-            .sign(&pairing_deposit_bytes(&cap, &payload))
-            .to_vec();
-        let recipient_hex = hex::encode(recipient_pub);
-        let resp = router
-            .oneshot(json_request(
-                "POST",
-                &format!("/v1/bucket/{cap}/pair/{recipient_hex}"),
-                &payload,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let stranger = IdentityKey::generate();
+        let h = hex::encode([14u8; 32]);
+        assert_eq!(
+            pairbox_put_json(&router, &h, "deposit", &stranger, b"x", Some(&cap))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
     }
 
+    /// Oversized pairbox bodies are refused (8 KiB cap).
     #[tokio::test]
-    async fn pair_deposit_with_invalid_signature_is_rejected() {
+    async fn an_oversized_pairbox_body_is_rejected() {
         let (_dir, router) = test_app();
-        let (_owner, owner_pub, cap) = create_test_bucket(&router).await;
-
-        let mut payload = pairing_payload([0xAAu8; 32], owner_pub);
-        payload.sig = vec![0u8; 64]; // garbage, does not verify
-        let recipient_hex = hex::encode(payload.recipient_pub);
-        let resp = router
-            .oneshot(json_request(
-                "POST",
-                &format!("/v1/bucket/{cap}/pair/{recipient_hex}"),
-                &payload,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let key = IdentityKey::generate();
+        let h = hex::encode([15u8; 32]);
+        let big = vec![7u8; 8 * 1024 + 1];
+        assert_eq!(
+            pairbox_put_json(&router, &h, "join", &key, &big, None)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 
-    /// A device that is NOT the recipient (no private key for
-    /// `recipient_pub`, even holding the capability) cannot fetch a payload
-    /// addressed to someone else.
-    #[tokio::test]
-    async fn pair_fetch_with_wrong_signer_is_rejected() {
-        let (_dir, router) = test_app();
-        let (owner, owner_pub, cap) = create_test_bucket(&router).await;
-
-        let recipient = IdentityKey::generate();
-        let recipient_pub = recipient.verifying_key.to_bytes();
-        let add_entry = DeviceEntry {
-            device_pub: recipient_pub,
-            authorized_by: owner_pub,
-            auth_sig: owner
-                .sign(&authorize_device_bytes(&cap, &recipient_pub, 1))
-                .to_vec(),
-            op_counter: 1,
-        };
-        router
-            .clone()
-            .oneshot(json_request(
-                "POST",
-                &format!("/v1/bucket/{cap}/devices"),
-                &add_entry,
-            ))
-            .await
-            .unwrap();
-
-        let mut payload = pairing_payload(recipient_pub, owner_pub);
-        payload.sig = owner.sign(&pairing_deposit_bytes(&cap, &payload)).to_vec();
-        let recipient_hex = hex::encode(recipient_pub);
-        router
-            .clone()
-            .oneshot(json_request(
-                "POST",
-                &format!("/v1/bucket/{cap}/pair/{recipient_hex}"),
-                &payload,
-            ))
-            .await
-            .unwrap();
-
-        // An attacker holding only the capability, signing with SOME OTHER
-        // key (not recipient's), must not be able to fetch/consume it.
-        let attacker = IdentityKey::generate();
-        let forged_sig = hex::encode(attacker.sign(&pairing_fetch_bytes(&cap, &recipient_pub)));
-        let fetch_req = Request::builder()
-            .method("GET")
-            .uri(format!(
-                "/v1/bucket/{cap}/pair/{recipient_hex}?sig={forged_sig}"
-            ))
-            .body(Body::empty())
-            .unwrap();
-        let resp = router.clone().oneshot(fetch_req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-
-        // The genuine recipient can still fetch it afterward — the failed
-        // attempt above didn't consume it.
-        let real_sig = hex::encode(recipient.sign(&pairing_fetch_bytes(&cap, &recipient_pub)));
-        let fetch_req2 = Request::builder()
-            .method("GET")
-            .uri(format!(
-                "/v1/bucket/{cap}/pair/{recipient_hex}?sig={real_sig}"
-            ))
-            .body(Body::empty())
-            .unwrap();
-        let resp2 = router.oneshot(fetch_req2).await.unwrap();
-        assert_eq!(resp2.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn pair_fetch_with_nothing_deposited_is_not_found() {
-        let (_dir, router) = test_app();
-        let (owner, owner_pub, cap) = create_test_bucket(&router).await;
-
-        // Recipient is authorized (as it would be by the time B fetches:
-        // `pair_approve` authorizes B before depositing) but A never got
-        // around to depositing anything for it.
-        let recipient = IdentityKey::generate();
-        let recipient_pub = recipient.verifying_key.to_bytes();
-        let add_entry = DeviceEntry {
-            device_pub: recipient_pub,
-            authorized_by: owner_pub,
-            auth_sig: owner
-                .sign(&authorize_device_bytes(&cap, &recipient_pub, 1))
-                .to_vec(),
-            op_counter: 1,
-        };
-        router
-            .clone()
-            .oneshot(json_request(
-                "POST",
-                &format!("/v1/bucket/{cap}/devices"),
-                &add_entry,
-            ))
-            .await
-            .unwrap();
-
-        let recipient_hex = hex::encode(recipient_pub);
-        let sig = hex::encode(recipient.sign(&pairing_fetch_bytes(&cap, &recipient_pub)));
-        let req = Request::builder()
-            .method("GET")
-            .uri(format!("/v1/bucket/{cap}/pair/{recipient_hex}?sig={sig}"))
-            .body(Body::empty())
-            .unwrap();
-        let resp = router.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    }
-
-    /// App-level wiring test for Task 3: with a `bucket_create_burst = 1`
-    /// limiter attached, a second `POST /v1/bucket` from the same client IP
-    /// within the window is rejected `429` (with a `Retry-After` header),
-    /// even though the general per-IP quota is generous — proving the
-    /// stricter bucket-create quota is actually enforced end-to-end through
-    /// the middleware, not just at the `Limiters` unit level.
     #[tokio::test]
     async fn second_bucket_create_from_same_ip_within_burst_is_rate_limited() {
         let dir = tempfile::tempdir().unwrap();

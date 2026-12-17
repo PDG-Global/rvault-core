@@ -21,12 +21,12 @@ struct RvaultAppMain: App {
         .menuBarExtraStyle(.window)
         .commands {
             CommandMenu("Vault") {
-                Button("Pair a Device…") { openWindow(id: "pair") }
+                Button("Add a Device…") { openWindow(id: "pair") }
                 Button("Devices…") { openWindow(id: "devices") }
             }
         }
 
-        Window("Pair a device", id: "pair") {
+        Window("Add a device", id: "pair") {
             PairWindowContent(session: session)
         }
 
@@ -130,7 +130,7 @@ struct RvaultAppMain: App {
     }
 }
 
-/// Content for the `Window("Pair a device", id: "pair")` scene. Requires an
+/// Content for the `Window("Add a device", id: "pair")` scene. Requires an
 /// unlocked vault (`InviteView`'s job needs the live `Vault` actor); shows a
 /// placeholder if the window is left open across a lock.
 private struct PairWindowContent: View {

@@ -467,6 +467,96 @@ const EPOCH_SIGNING_PREFIX: &[u8] = b"rvault-device-epoch-v1";
 /// transition depends on).
 pub const EPOCH_ITEM_TYPE_TAG: u8 = 0xFE;
 
+/// `item_type_tag` marking a revocation-tombstone record: an ordinary
+/// signed record whose `ct` is the PLAINTEXT bincode of a
+/// [`RevocationTombstone`] (nothing secret — a tombstone only names keys).
+pub const TOMBSTONE_ITEM_TYPE_TAG: u8 = 0xFF;
+
+/// Every tombstone record's `item_id` carries this prefix, binding the row
+/// to exactly one target device (`tombstone_item_id(target)`), so a single
+/// malicious writer cannot file many distinct-id records revoking one
+/// victim to evade the per-target LWW dedup.
+pub const TOMBSTONE_ITEM_ID_PREFIX: &str = "__rvault_tombstone__:";
+
+/// The reserved `item_id` of the tombstone revoking `revoked`.
+pub fn tombstone_item_id(revoked: &[u8; 32]) -> String {
+    format!("{TOMBSTONE_ITEM_ID_PREFIX}{}", hex::encode(revoked))
+}
+
+/// The intrinsic (stateless) claim a tombstone [`Record`] makes, once its
+/// self-contained checks pass: "`revoker` revoked `revoked` at
+/// `op_counter`". Eligibility of the revoker (is it in the walk-authorized
+/// set? is the counter fresh?) is stateful and decided by the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TombstoneClaim {
+    pub revoker: [u8; 32],
+    pub revoked: [u8; 32],
+    pub op_counter: u64,
+}
+
+/// Validates the intrinsic, self-contained part of a candidate tombstone
+/// [`Record`] and returns the [`TombstoneClaim`] it makes, or `None`
+/// (silently ignored, never an error) if any check fails: correct
+/// `item_type_tag`; the enclosing `Record.sig` verifies over
+/// [`record_signing_bytes`] under `record.device_pub`; the `item_id` is
+/// exactly [`tombstone_item_id`] of the payload's target; the revoker names
+/// itself (`revoked_by_pub == record.device_pub`); the target is not
+/// `founder` (the un-revocable trust anchor); and `op_counter != 0` (the
+/// freshness floor). Moved to rvault-proto for E5 so the sync SERVER can
+/// apply the same rule to its genesis anchor without depending on
+/// rvault-core (Thomas's R3 fix: `tombstoned_set` used to trust any
+/// tombstone whose id matched).
+pub fn verify_tombstone(record: &Record, cap: &str, founder: &[u8; 32]) -> Option<TombstoneClaim> {
+    let mut anchor = std::collections::HashSet::new();
+    anchor.insert(*founder);
+    verify_tombstone_against(record, cap, &anchor)
+}
+
+/// [`verify_tombstone`] against a SET of un-revocable trust anchors: the
+/// sync server's walk can hold several self-authorized roots, and no root
+/// may be tombstoned. (E5, Thomas's R3 fix.)
+pub fn verify_tombstone_against(
+    record: &Record,
+    cap: &str,
+    unrevocable: &std::collections::HashSet<[u8; 32]>,
+) -> Option<TombstoneClaim> {
+    if record.item_type_tag != TOMBSTONE_ITEM_TYPE_TAG {
+        return None;
+    }
+    // The enclosing record signature must verify under its device_pub.
+    let signing_bytes = record_signing_bytes(cap, record);
+    let sig_valid = (|| {
+        let vk = VerifyingKey::from_bytes(&record.device_pub).ok()?;
+        let sig = Signature::try_from(record.sig.as_slice()).ok()?;
+        use ed25519_dalek::Verifier;
+        vk.verify(&signing_bytes, &sig).ok()
+    })();
+    if sig_valid.is_none() {
+        return None;
+    }
+    let payload: RevocationTombstone = bincode::deserialize(&record.ct).ok()?;
+    if record.item_id != tombstone_item_id(&payload.revoked_device_pub) {
+        return None;
+    }
+    // The revoker must name itself (no third party can be forged in).
+    if payload.revoked_by_pub != record.device_pub {
+        return None;
+    }
+    // The founder(s) / trust anchors are un-revocable.
+    if unrevocable.contains(&payload.revoked_device_pub) {
+        return None;
+    }
+    // Freshness floor (op_counter is a u64; 0 is the never-used baseline).
+    if payload.op_counter == 0 {
+        return None;
+    }
+    Some(TombstoneClaim {
+        revoker: record.device_pub,
+        revoked: payload.revoked_device_pub,
+        op_counter: payload.op_counter,
+    })
+}
+
 /// The single stable `item_id` of the epoch record: one row per bucket,
 /// `version = op_counter`, so the server's existing LWW upsert makes a
 /// replayed stale epoch a server-side no-op.
@@ -502,6 +592,104 @@ pub const EPOCH_FLAG_ENDS_DUAL_WRITE: u64 = 1;
 ///
 /// `Debug` is hand-written like the other wire types: public keys are
 /// shown only as byte lengths, counters and flags in full.
+/// One sealed device label: `key_tag[4] ‖ nonce[12] ‖ ct[80]`, fixed
+/// size so neither the name nor its length leaks (E3 follow-up wire
+/// change, "option C": random nonce + carry-forward, so the server's
+/// rule-4 check stays a byte comparison while the server never learns
+/// what a label says).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SealedLabel {
+    /// First 4 bytes of the vault key id the label key was derived from.
+    pub key_tag: [u8; 4],
+    /// Random per seal; never reused for a re-seal of changed content.
+    pub nonce: [u8; 12],
+    /// AEAD over the padded label (see [`LABEL_PLAINTEXT_BYTES`]):
+    /// `len[1] ‖ label[len] ‖ zeros`, canonical — decryption rejects a
+    /// wrong length byte or non-zero filler, so a label has exactly one
+    /// valid encoding.
+    pub ct: [u8; 80],
+}
+
+impl SealedLabel {
+    /// The fixed 96-byte wire encoding (`key_tag ‖ nonce ‖ ct`).
+    pub fn to_bytes(&self) -> [u8; LABEL_SEALED_BYTES] {
+        let mut out = [0u8; LABEL_SEALED_BYTES];
+        out[..4].copy_from_slice(&self.key_tag);
+        out[4..16].copy_from_slice(&self.nonce);
+        out[16..].copy_from_slice(&self.ct);
+        out
+    }
+
+    /// Parse the fixed 96-byte wire encoding.
+    pub fn from_bytes(b: &[u8; LABEL_SEALED_BYTES]) -> Self {
+        let mut key_tag = [0u8; 4];
+        let mut nonce = [0u8; 12];
+        let mut ct = [0u8; 80];
+        key_tag.copy_from_slice(&b[..4]);
+        nonce.copy_from_slice(&b[4..16]);
+        ct.copy_from_slice(&b[16..]);
+        SealedLabel { key_tag, nonce, ct }
+    }
+}
+
+impl Serialize for SealedLabel {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        // Binary formats (bincode — the sync record wire) get the raw
+        // 96-byte image; human-readable formats (JSON — the E4 epoch
+        // endpoint) get hex, which round-trips where a borrowed byte
+        // array cannot.
+        if ser.is_human_readable() {
+            ser.serialize_str(&hex::encode(self.to_bytes()))
+        } else {
+            ser.serialize_bytes(&self.to_bytes())
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SealedLabel {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        if de.is_human_readable() {
+            let s: String = serde::Deserialize::deserialize(de)?;
+            let raw = hex::decode(&s)
+                .map_err(|_| serde::de::Error::custom("sealed label must be hex"))?;
+            let arr: &[u8; LABEL_SEALED_BYTES] = raw
+                .as_slice()
+                .try_into()
+                .map_err(|_| serde::de::Error::custom("sealed label must be exactly 96 bytes"))?;
+            Ok(SealedLabel::from_bytes(arr))
+        } else {
+            let v: &[u8] = serde::Deserialize::deserialize(de)?;
+            let arr: &[u8; LABEL_SEALED_BYTES] = v
+                .try_into()
+                .map_err(|_| serde::de::Error::custom("sealed label must be exactly 96 bytes"))?;
+            Ok(SealedLabel::from_bytes(arr))
+        }
+    }
+}
+
+/// The fixed wire size of a [`SealedLabel`] (4 + 12 + 80).
+pub const LABEL_SEALED_BYTES: usize = 96;
+/// The padded plaintext block: `len[1] ‖ label[len] ‖ zeros` — a 1-byte
+/// length prefix plus up to [`MAX_LABEL_BYTES`] of label, zero-filled.
+/// Canonical: decryption rejects a wrong length byte or non-zero
+/// filler, so a label has exactly one valid encoding.
+pub const LABEL_PLAINTEXT_BYTES: usize = 64;
+/// Maximum label length in bytes of UTF-8 (63, so the length prefix
+/// fits the padded block). Client-enforced at seal/decrypt time; the
+/// wire cannot see it.
+pub const MAX_LABEL_BYTES: usize = 63;
+/// HKDF `info` for the epoch label key, derived from the vault key —
+/// never the vault key itself.
+pub const LABEL_KEY_INFO: &str = "rvault epoch label v1";
+
+/// A zeroed sealed label, for tests and fixtures that never decrypt.
+#[cfg(test)]
+pub const SEALED_LABEL_ZERO: SealedLabel = SealedLabel {
+    key_tag: [0u8; 4],
+    nonce: [0u8; 12],
+    ct: [0u8; 80],
+};
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct DeviceEpoch {
     /// == `predecessor.op_counter + 1` (exact successor).
@@ -513,8 +701,15 @@ pub struct DeviceEpoch {
     /// Admin subset of `devices` (sorted, non-empty — an epoch that would
     /// leave zero admins is invalid).
     pub admins: Vec<[u8; 32]>,
-    /// Human-readable name per device, sorted by pubkey, one per device.
-    pub labels: Vec<([u8; 32], String)>,
+    /// Sealed human-readable name per device, sorted by pubkey, one per
+    /// device. Each is a fixed [`LABEL_SEALED_BYTES`]-byte blob
+    /// (`key_tag[4] ‖ nonce[12] ‖ ct[80]`, ct = AEAD(pad64(label)) under
+    /// the epoch label key, AAD = cap-hash ‖ pubkey). Opaque to the
+    /// server and to validation: structural checks see only the fixed
+    /// size, and rule-4's "labels otherwise identical" is a byte
+    /// comparison — unchanged labels are carried forward verbatim, never
+    /// re-encrypted.
+    pub labels: Vec<([u8; 32], SealedLabel)>,
     /// Marker bits (see [`EPOCH_FLAG_ENDS_DUAL_WRITE`]); 0 is a normal epoch.
     pub flags: u64,
     /// == `epoch_id`; the shared per-bucket device-mutation counter, carried
@@ -577,10 +772,13 @@ pub fn epoch_signing_bytes(cap: &str, epoch: &DeviceEpoch) -> Vec<u8> {
         out.extend_from_slice(a);
     }
     out.extend_from_slice(&(epoch.labels.len() as u64).to_le_bytes());
-    for (pk, name) in &epoch.labels {
+    for (pk, sealed) in &epoch.labels {
         out.extend_from_slice(pk);
-        out.extend_from_slice(&(name.as_bytes().len() as u64).to_le_bytes());
-        out.extend_from_slice(name.as_bytes());
+        // Sealed labels are a fixed 96 bytes, hashed/signed as opaque
+        // ciphertext — the signature and the hash chain commit to the
+        // sealed bytes, never to plaintext (option C).
+        out.extend_from_slice(&(LABEL_SEALED_BYTES as u64).to_le_bytes());
+        out.extend_from_slice(&sealed.to_bytes());
     }
     out.extend_from_slice(&epoch.flags.to_le_bytes());
     out.extend_from_slice(&epoch.op_counter.to_le_bytes());
@@ -600,103 +798,67 @@ pub fn device_epoch_hash(cap: &str, epoch: &DeviceEpoch) -> [u8; 32] {
     out
 }
 
-/// Domain-separation prefix for [`pairing_deposit_bytes`].
-const PAIRING_DEPOSIT_PREFIX: &[u8] = b"rvault-pairing-deposit-v1";
-/// Domain-separation prefix for [`pairing_fetch_bytes`].
-const PAIRING_FETCH_PREFIX: &[u8] = b"rvault-pairing-fetch-v1";
+// ---------------------------------------------------------------------------
+// R6 pairbox (spec §6.1/§6.5): the token-keyed pairing mailbox. The raw
+// 128-bit pairing token never crosses the wire — the slot is addressed by
+// `H(token)` (SHA-256, hex, in the URL path), so the server's database and
+// logs never hold a value that appears in code1. Every write/delete/fetch
+// is authenticated by an Ed25519 signature from the slot's writer (the
+// fetch only for the deposit slot, gated on the join slot's writer — see
+// `rvault_server::app`).
 
-/// The opaque payload exchanged through the blind-pairing endpoints
-/// (`POST`/`GET /v1/bucket/{cap}/pair/{pubkey}` — see `rvault_server::app`)
-/// during X3DH device pairing (C2 Task 3): device A deposits `ct` — an AEAD
-/// ciphertext of the vault key, encrypted to an X3DH-derived shared secret
-/// only the intended device B can also derive (see `rvault_core::pair`) —
-/// addressed to `recipient_pub` (B's device key); B later fetches it back
-/// out by that same key. The server only ever sees these opaque bytes: it
-/// cannot decrypt `ct`, and this crate (which defines the type) has no
-/// dependency on anything in `rvault-core` that could.
-///
-/// `depositor_pub`/`sig` authenticate the *deposit* itself: `sig` is an
-/// Ed25519 signature by `depositor_pub` over [`pairing_deposit_bytes`], and
-/// the server requires `depositor_pub` to already be authorized in `cap`'s
-/// bucket before accepting the write — mirroring every other mutating
-/// endpoint in this API (see `rvault_server::app`'s module doc: signature
-/// verified first, authorization checked second). This stops a bare
-/// capability-holder (no signing key for any authorized device) from
-/// overwriting a pending pairing payload with garbage.
-///
-/// `Debug` is hand-written (not derived): `ct` and `sig` must never be
-/// dumped in full by a stray `{:?}`/log call.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct PairingPayload {
-    pub recipient_pub: [u8; 32],
-    pub nonce: [u8; 12],
-    pub ct: Vec<u8>,
-    pub depositor_pub: [u8; 32],
-    pub sig: Vec<u8>,
-}
+/// Domain-separation prefix for [`pairbox_write_bytes`].
+const PAIRBOX_WRITE_PREFIX: &[u8] = b"rvault-pairbox-write-v1";
+/// Domain-separation prefix for [`pairbox_delete_bytes`].
+const PAIRBOX_DELETE_PREFIX: &[u8] = b"rvault-pairbox-delete-v1";
+/// Domain-separation prefix for [`pairbox_fetch_bytes`].
+const PAIRBOX_FETCH_PREFIX: &[u8] = b"rvault-pairbox-fetch-v1";
 
-impl fmt::Debug for PairingPayload {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PairingPayload")
-            .field(
-                "recipient_pub",
-                &format_args!("<{} bytes>", self.recipient_pub.len()),
-            )
-            .field("nonce", &format_args!("<{} bytes>", self.nonce.len()))
-            .field("ct", &format_args!("<{} bytes>", self.ct.len()))
-            .field(
-                "depositor_pub",
-                &format_args!("<{} bytes>", self.depositor_pub.len()),
-            )
-            .field("sig", &format_args!("<{} bytes>", self.sig.len()))
-            .finish()
-    }
-}
-
-/// Canonical byte encoding signed by the depositing device
-/// (`payload.depositor_pub`) to authorize a `POST /pair/{recipient_pub}`
-/// deposit.
-///
-/// `cap` is bound in (length-prefixed, first) for the same
-/// cross-bucket-anti-replay reason as every other signing-bytes builder in
-/// this module. Every field up to `depositor_pub` is fixed-width, leaving
-/// `ct` as the sole variable-length field — placed last with no length
-/// marker of its own needed, same reasoning as [`record_signing_bytes`].
-/// `payload.sig` itself is excluded (a value can't sign over itself).
-pub fn pairing_deposit_bytes(cap: &str, payload: &PairingPayload) -> Vec<u8> {
-    let cap_bytes = cap.as_bytes();
+/// Canonical byte encoding signed by `writer_pub` to authorize a
+/// `PUT /v1/pairbox/{slot_hash}/{slot}` write. `body` is variable-length
+/// and placed last (same reasoning as [`record_signing_bytes`]).
+pub fn pairbox_write_bytes(
+    slot_hash: &[u8; 32],
+    slot: &str,
+    writer_pub: &[u8; 32],
+    body: &[u8],
+) -> Vec<u8> {
+    let slot_bytes = slot.as_bytes();
     let mut out = Vec::with_capacity(
-        PAIRING_DEPOSIT_PREFIX.len() + 8 + cap_bytes.len() + 32 + 12 + 32 + payload.ct.len(),
+        PAIRBOX_WRITE_PREFIX.len() + 32 + 8 + slot_bytes.len() + 32 + body.len(),
     );
-    out.extend_from_slice(PAIRING_DEPOSIT_PREFIX);
-    out.extend_from_slice(&(cap_bytes.len() as u64).to_le_bytes());
-    out.extend_from_slice(cap_bytes);
-    out.extend_from_slice(&payload.recipient_pub);
-    out.extend_from_slice(&payload.nonce);
-    out.extend_from_slice(&payload.depositor_pub);
-    out.extend_from_slice(&payload.ct);
+    out.extend_from_slice(PAIRBOX_WRITE_PREFIX);
+    out.extend_from_slice(slot_hash);
+    out.extend_from_slice(&(slot_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(slot_bytes);
+    out.extend_from_slice(writer_pub);
+    out.extend_from_slice(body);
     out
 }
 
-/// Canonical byte encoding signed by `self_pub` to authorize a
-/// `GET /pair/{self_pub}` fetch-and-consume — proof the caller holds
-/// `self_pub`'s private key, not merely the bucket capability (which alone
-/// would let anyone holding it race the rightful recipient to consume a
-/// payload addressed to a device they don't control).
-///
-/// No freshness counter is needed here, unlike device add/revoke: the
-/// underlying resource can be fetched at most once, ever (the server
-/// deletes the row on read — see
-/// `rvault_server::BlobStore::pair_fetch_consume`), so a captured signature
-/// can be replayed to *attempt* a fetch but can never succeed a second
-/// time regardless.
-pub fn pairing_fetch_bytes(cap: &str, self_pub: &[u8; 32]) -> Vec<u8> {
-    let cap_bytes = cap.as_bytes();
-    let mut out = Vec::with_capacity(PAIRING_FETCH_PREFIX.len() + 8 + cap_bytes.len() + 32);
-    out.extend_from_slice(PAIRING_FETCH_PREFIX);
-    out.extend_from_slice(&(cap_bytes.len() as u64).to_le_bytes());
-    out.extend_from_slice(cap_bytes);
-    out.extend_from_slice(self_pub);
+/// Canonical byte encoding signed by the slot's writer to authorize a
+/// `DELETE /v1/pairbox/{slot_hash}/{slot}` — only the writer may delete
+/// (a code1-holder must not be able to wipe the other side's slots).
+pub fn pairbox_delete_bytes(slot_hash: &[u8; 32], slot: &str, writer_pub: &[u8; 32]) -> Vec<u8> {
+    let slot_bytes = slot.as_bytes();
+    let mut out = Vec::with_capacity(PAIRBOX_DELETE_PREFIX.len() + 32 + 8 + slot_bytes.len() + 32);
+    out.extend_from_slice(PAIRBOX_DELETE_PREFIX);
+    out.extend_from_slice(slot_hash);
+    out.extend_from_slice(&(slot_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(slot_bytes);
+    out.extend_from_slice(writer_pub);
+    out
+}
+
+/// Canonical byte encoding signed by the fetching device to authorize a
+/// `GET /v1/pairbox/{slot_hash}/deposit` — proof the caller holds the
+/// private key of the JOIN slot's writer (device B), so a code1-holder who
+/// never completed the ceremony cannot read the vault-key ciphertext.
+pub fn pairbox_fetch_bytes(slot_hash: &[u8; 32], fetcher_pub: &[u8; 32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PAIRBOX_FETCH_PREFIX.len() + 32 + 32);
+    out.extend_from_slice(PAIRBOX_FETCH_PREFIX);
+    out.extend_from_slice(slot_hash);
+    out.extend_from_slice(fetcher_pub);
     out
 }
 
@@ -809,6 +971,247 @@ pub fn queue_fetch_bytes(cap: &str, self_pub: &[u8; 32]) -> Vec<u8> {
     out
 }
 
+// ─── E4: pure epoch validation (shared by client and server) ─────────
+//
+use ed25519_dalek::{Signature, VerifyingKey};
+
+// The server validates epochs with exactly the same rules the client
+// enforces, from this crate alone — rvault-server has no rvault-core
+// dependency and never gains one.
+
+/// Maximum serialized size of one epoch record (server-enforced, E4):
+/// epochs are small consensus objects; anything larger is abuse.
+pub const MAX_EPOCH_BLOB_BYTES: usize = 64 * 1024;
+/// Maximum devices in one epoch (server-enforced, E4): real vaults have
+/// a handful; the cap keeps a padded device list from bloating the
+/// materialized set the server authorizes against.
+pub const MAX_EPOCH_DEVICES: usize = 256;
+
+/// Every flag bit this build understands (spec §5.1). Any other bit set is
+/// a hard rejection — an epoch carrying an unknown marker must not be
+/// silently honored by a build that cannot interpret it.
+pub const KNOWN_EPOCH_FLAGS: u64 = EPOCH_FLAG_ENDS_DUAL_WRITE;
+
+/// Why an epoch was rejected. Each variant names exactly one spec rule, so
+/// tests pin one rule each and a regression names the rule it broke.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EpochReject {
+    /// `sig` is not exactly 64 bytes (workspace serde convention; spec §5.1).
+    MalformedSignature,
+    /// `epoch_id != op_counter` (they are the same counter, §5.1).
+    CounterMismatch,
+    /// An unknown `flags` bit is set (spec §5.1 / E1 flags word).
+    UnknownFlags,
+    /// `devices` is not strictly ascending and duplicate-free (§5.3 rule 5).
+    DevicesNotSortedUnique,
+    /// `admins` is not strictly ascending and duplicate-free (§5.3 rule 5).
+    AdminsNotSortedUnique,
+    /// `admins` is empty — one epoch must never strand the vault with no
+    /// signing authority (§5.3 rule 5).
+    AdminsEmpty,
+    /// `admins` is not a subset of `devices` (§5.3 rule 5).
+    AdminsNotSubset,
+    /// `labels` is not sorted by pubkey with unique keys (§5.3 rule 5).
+    LabelsNotSortedUnique,
+    /// The label set does not cover exactly the device set — one label per
+    /// device, no label for a non-device (§5.3 rule 5).
+    LabelDeviceMismatch,
+    /// The signature does not verify over `epoch_signing_bytes(cap, E)`
+    /// under `signer_pub` (§5.3 rule 1).
+    BadSignature,
+    /// Genesis: `predecessor_hash` is not `0^32` or `epoch_id` is not 1.
+    BadGenesisLink,
+    /// `signer_pub` is not in the *predecessor's* device set (§5.3 rule 1;
+    /// for genesis: not in its own device set — an epoch cannot smuggle in
+    /// a signer the previous set never trusted).
+    SignerNotTrusted,
+    /// `op_counter != predecessor.op_counter + 1` — not the exact
+    /// successor (§5.3 rule 2).
+    NotExactSuccessor,
+    /// `predecessor_hash != device_epoch_hash(predecessor)` (§5.3 rule 3).
+    PredecessorHashMismatch,
+    /// The device/admin/label sets changed but the signer is not in the
+    /// predecessor's *admin* set, and the change is not the single allowed
+    /// self-removal (§5.3 rule 4, one wording).
+    AuthorityViolation,
+    /// More than [`MAX_EPOCH_DEVICES`] devices — a padded list would
+    /// bloat the materialized set the server authorizes against (E4;
+    /// client and server agree, so the cap lives here).
+    TooManyDevices,
+    /// `epoch_id` or `op_counter` above `i64::MAX` (E4): server storage
+    /// is SQLite `i64`, and a wrapping cast would corrupt the head
+    /// pointer and overflow `epoch_id + 1` in gap-fill. Rejected here so
+    /// every validation path — genesis, successor, unlinked — shares the
+    /// guard.
+    CounterOutOfRange,
+}
+
+impl std::fmt::Display for EpochReject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            EpochReject::MalformedSignature => "signature is not exactly 64 bytes",
+            EpochReject::CounterMismatch => "epoch_id != op_counter",
+            EpochReject::UnknownFlags => "unknown flags bit set",
+            EpochReject::DevicesNotSortedUnique => "devices not sorted and unique",
+            EpochReject::AdminsNotSortedUnique => "admins not sorted and unique",
+            EpochReject::AdminsEmpty => "epoch would leave zero admins",
+            EpochReject::AdminsNotSubset => "admins not a subset of devices",
+            EpochReject::LabelsNotSortedUnique => "labels not sorted by pubkey with unique keys",
+            EpochReject::LabelDeviceMismatch => "not exactly one label per device",
+            EpochReject::BadSignature => "epoch signature does not verify",
+            EpochReject::BadGenesisLink => "bad genesis link (predecessor_hash or epoch_id)",
+            EpochReject::SignerNotTrusted => "signer not in the trusted device set",
+            EpochReject::NotExactSuccessor => "not the exact successor (op_counter)",
+            EpochReject::PredecessorHashMismatch => "predecessor_hash mismatch",
+            EpochReject::AuthorityViolation => {
+                "set change by a non-admin that is not the signer's own removal"
+            }
+            EpochReject::TooManyDevices => "more devices than the epoch cap",
+            EpochReject::CounterOutOfRange => "epoch_id or op_counter above i64::MAX",
+        };
+        f.write_str(s)
+    }
+}
+
+/// Structural rules that hold for every epoch, genesis or successor,
+/// regardless of chain position (§5.3 rule 5 plus the wire-level rules).
+pub fn validate_structure(epoch: &DeviceEpoch) -> std::result::Result<(), EpochReject> {
+    if epoch.sig.len() != 64 {
+        return Err(EpochReject::MalformedSignature);
+    }
+    if epoch.epoch_id != epoch.op_counter {
+        return Err(EpochReject::CounterMismatch);
+    }
+    if epoch.flags & !KNOWN_EPOCH_FLAGS != 0 {
+        return Err(EpochReject::UnknownFlags);
+    }
+    fn sorted_unique(v: &[[u8; 32]]) -> bool {
+        v.windows(2).all(|w| w[0] < w[1])
+    }
+    if epoch.epoch_id > i64::MAX as u64 || epoch.op_counter > i64::MAX as u64 {
+        return Err(EpochReject::CounterOutOfRange);
+    }
+    if epoch.devices.len() > MAX_EPOCH_DEVICES {
+        return Err(EpochReject::TooManyDevices);
+    }
+    if !sorted_unique(&epoch.devices) {
+        return Err(EpochReject::DevicesNotSortedUnique);
+    }
+    if !sorted_unique(&epoch.admins) {
+        return Err(EpochReject::AdminsNotSortedUnique);
+    }
+    if epoch.admins.is_empty() {
+        return Err(EpochReject::AdminsEmpty);
+    }
+    if !epoch.admins.iter().all(|a| epoch.devices.contains(a)) {
+        return Err(EpochReject::AdminsNotSubset);
+    }
+    // Labels: sorted by pubkey with unique keys; exactly one label per
+    // device — a label for a non-device is as much a violation as a device
+    // with no label ("one label per device", §5.3 rule 5; the self-removal
+    // wording in rule 4 relies on it).
+    if !epoch.labels.windows(2).all(|w| w[0].0 < w[1].0) {
+        return Err(EpochReject::LabelsNotSortedUnique);
+    }
+    let label_keys: Vec<[u8; 32]> = epoch.labels.iter().map(|(pk, _)| *pk).collect();
+    if label_keys != epoch.devices {
+        return Err(EpochReject::LabelDeviceMismatch);
+    }
+    Ok(())
+}
+
+/// Verify the epoch's own signature over `epoch_signing_bytes(cap, E)`
+/// under `signer_pub` (§5.3 rule 1, first half).
+fn verify_epoch_sig(cap: &str, epoch: &DeviceEpoch) -> std::result::Result<(), EpochReject> {
+    let vk = VerifyingKey::from_bytes(&epoch.signer_pub).map_err(|_| EpochReject::BadSignature)?;
+    let sig = Signature::try_from(epoch.sig.as_slice()).map_err(|_| EpochReject::BadSignature)?;
+    // verify_strict: small-order / non-canonical signatures are rejected —
+    // an epoch is consensus data, malleability has no place here.
+    vk.verify_strict(&epoch_signing_bytes(cap, epoch), &sig)
+        .map_err(|_| EpochReject::BadSignature)
+}
+
+/// Validate a genesis epoch (no locally-held predecessor): structural
+/// rules, the genesis link (`predecessor_hash == 0^32`, `epoch_id == 1`),
+/// the signer in its own device set, and the signature (§5.3 rules 1 and 5
+/// with no predecessor to chain from).
+pub fn validate_genesis(cap: &str, epoch: &DeviceEpoch) -> std::result::Result<(), EpochReject> {
+    validate_structure(epoch)?;
+    if epoch.predecessor_hash != [0u8; 32] || epoch.epoch_id != 1 {
+        return Err(EpochReject::BadGenesisLink);
+    }
+    if !epoch.devices.contains(&epoch.signer_pub) {
+        return Err(EpochReject::SignerNotTrusted);
+    }
+    verify_epoch_sig(cap, epoch)
+}
+
+/// Validate `epoch` on its own — structure and signature, no chain
+/// position (E4's server-side gap-fill: a predecessor the server's
+/// epochs table never stored, certified by a stored successor's
+/// predecessor_hash — the chain commits to it, so no genesis anchor or
+/// authority check applies).
+pub fn validate_unlinked(cap: &str, epoch: &DeviceEpoch) -> std::result::Result<(), EpochReject> {
+    validate_structure(epoch)?;
+    verify_epoch_sig(cap, epoch)
+}
+
+/// Validate `epoch` as the exact successor of the held `pred`
+/// (§5.3 rules 1–5):
+///
+/// 1. the signature verifies under `signer_pub`, and `signer_pub` is in the
+///    **predecessor's** device set;
+/// 2. `op_counter == pred.op_counter + 1` (exact successor);
+/// 3. `predecessor_hash == device_epoch_hash(cap, pred)`;
+/// 4. authority: if the device, admin or label sets changed, the signer
+///    must be in the predecessor's **admin** set — with exactly one
+///    exception, stated identically here, in the server (§5.11) and in the
+///    tests: a non-admin signer may remove **only itself**, i.e. the epoch
+///    is honored iff `E.admins == P.admins` and
+///    `E.devices == P.devices \ {signer_pub}` and
+///    `E.labels == P.labels \ {signer_pub's entry}` (the signer's own label
+///    leaves with the device). Any other change by a non-admin — including
+///    a label-only rename — is rejected;
+/// 5. set invariants (checked in [`validate_structure`]).
+pub fn validate_successor(
+    cap: &str,
+    pred: &DeviceEpoch,
+    epoch: &DeviceEpoch,
+) -> std::result::Result<(), EpochReject> {
+    validate_structure(epoch)?;
+    if !pred.devices.contains(&epoch.signer_pub) {
+        return Err(EpochReject::SignerNotTrusted);
+    }
+    verify_epoch_sig(cap, epoch)?;
+    if epoch.op_counter != pred.op_counter.saturating_add(1) {
+        return Err(EpochReject::NotExactSuccessor);
+    }
+    if epoch.predecessor_hash != device_epoch_hash(cap, pred) {
+        return Err(EpochReject::PredecessorHashMismatch);
+    }
+    if epoch.devices != pred.devices || epoch.admins != pred.admins || epoch.labels != pred.labels {
+        let is_self_removal = epoch.admins == pred.admins
+            && epoch.devices
+                == pred
+                    .devices
+                    .iter()
+                    .copied()
+                    .filter(|d| *d != epoch.signer_pub)
+                    .collect::<Vec<_>>()
+            && epoch.labels
+                == pred
+                    .labels
+                    .iter()
+                    .filter(|(pk, _)| *pk != epoch.signer_pub)
+                    .cloned()
+                    .collect::<Vec<_>>();
+        if !is_self_removal && !pred.admins.contains(&epoch.signer_pub) {
+            return Err(EpochReject::AuthorityViolation);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     /// R1+R2 E1 conformance fixtures: one fixed epoch, shared by the
@@ -819,6 +1222,16 @@ mod tests {
     mod epoch_fixtures {
         use super::super::*;
 
+        /// A deterministic sealed label for fixtures (content is opaque
+        /// to the wire; only the bytes matter).
+        fn sealed(a: u8, b: u8) -> SealedLabel {
+            SealedLabel {
+                key_tag: [a; 4],
+                nonce: [b; 12],
+                ct: [a ^ b; 80],
+            }
+        }
+
         pub fn fixture_epoch() -> DeviceEpoch {
             let devices: Vec<[u8; 32]> = (0..3u8).map(|i| [0x10 + i; 32]).collect();
             DeviceEpoch {
@@ -827,8 +1240,8 @@ mod tests {
                 devices: devices.clone(),
                 admins: vec![devices[0]],
                 labels: vec![
-                    (devices[0], "founder phone".to_string()),
-                    (devices[2], "laptop".to_string()),
+                    (devices[0], sealed(0xA1, 0x01)),
+                    (devices[2], sealed(0xA2, 0x02)),
                 ],
                 flags: EPOCH_FLAG_ENDS_DUAL_WRITE,
                 op_counter: 7,
@@ -839,13 +1252,15 @@ mod tests {
 
         pub const FIXTURE_CAP: &str = "sync:test-bucket";
 
-        /// Byte-exact `epoch_signing_bytes` for the fixture (353 bytes),
-        /// reproduced independently from the documented encoding.
-        pub const EXPECTED_SIGNING_BYTES_HEX: &str = "727661756c742d6465766963652d65706f63682d7631100000000000000073796e633a746573742d6275636b65740700000000000000202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f030000000000000010101010101010101010101010101010101010101010101010101010101010101111111111111111111111111111111111111111111111111111111111111111121212121212121212121212121212121212121212121212121212121212121201000000000000001010101010101010101010101010101010101010101010101010101010101010020000000000000010101010101010101010101010101010101010101010101010101010101010100d00000000000000666f756e6465722070686f6e65121212121212121212121212121212121212121212121212121212121212121206000000000000006c6170746f7001000000000000000700000000000000";
+        /// Byte-exact `epoch_signing_bytes` for the fixture (526 bytes),
+        /// computed independently from the documented encoding (a
+        /// from-the-docs Python re-implementation), so a drift in either
+        /// direction fails.
+        pub const EXPECTED_SIGNING_BYTES_HEX: &str = "727661756c742d6465766963652d65706f63682d7631100000000000000073796e633a746573742d6275636b65740700000000000000202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f030000000000000010101010101010101010101010101010101010101010101010101010101010101111111111111111111111111111111111111111111111111111111111111111121212121212121212121212121212121212121212121212121212121212121201000000000000001010101010101010101010101010101010101010101010101010101010101010020000000000000010101010101010101010101010101010101010101010101010101010101010106000000000000000a1a1a1a1010101010101010101010101a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a012121212121212121212121212121212121212121212121212121212121212126000000000000000a2a2a2a2020202020202020202020202a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a001000000000000000700000000000000";
 
         /// SHA-256 over those exact bytes (independently recomputed).
         pub const EXPECTED_HASH_HEX: &str =
-            "0ace09f3af45212f2a7f7f8e7559dc1c810c31bca1be6e4263b78fcceb9ed10f";
+            "7719f967ff367a8b74dad3982226593ad76901428f3eb8ce3775db0789b52b65";
     }
 
     #[test]
@@ -854,8 +1269,8 @@ mod tests {
         let bytes = epoch_signing_bytes(epoch_fixtures::FIXTURE_CAP, &epoch);
         assert_eq!(
             bytes.len(),
-            353,
-            "the fixture epoch must encode to exactly 353 bytes"
+            526,
+            "the fixture epoch must encode to exactly 526 bytes"
         );
         assert_eq!(
             bytes.iter().map(|b| format!("{b:02x}")).collect::<String>(),
@@ -866,13 +1281,50 @@ mod tests {
 
     #[test]
     fn device_epoch_hash_matches_the_independent_sha256() {
-        let epoch = epoch_fixtures::fixture_epoch();
-        let hash = device_epoch_hash(epoch_fixtures::FIXTURE_CAP, &epoch);
+        let hash = device_epoch_hash(
+            epoch_fixtures::FIXTURE_CAP,
+            &epoch_fixtures::fixture_epoch(),
+        );
         assert_eq!(
             hash.iter().map(|b| format!("{b:02x}")).collect::<String>(),
             epoch_fixtures::EXPECTED_HASH_HEX,
             "the hash-chain link must be SHA-256 over the exact signed image"
         );
+    }
+
+    /// The sealed-label wire decode is the format this change exists
+    /// for (gate arm: a wrong byte split in `from_bytes` compiled and
+    /// passed every test that only built structs in memory). Pin the
+    /// real paths: the raw 96-byte round trip, the serde/bincode path
+    /// the sync wire uses, and malformed lengths failing as errors.
+    #[test]
+    fn sealed_label_wire_round_trip_and_malformed_lengths() {
+        let sl = SealedLabel {
+            key_tag: [0xA1; 4],
+            nonce: [0x02; 12],
+            ct: [0xC3; 80],
+        };
+        // Raw bytes: every field survives the split exactly.
+        let bytes = sl.to_bytes();
+        assert_eq!(bytes.len(), LABEL_SEALED_BYTES);
+        let back = SealedLabel::from_bytes(&bytes);
+        assert_eq!(back, sl);
+        // The serde path the pull/upload wire uses: a whole DeviceEpoch
+        // through bincode; labels come back byte-identical and the epoch
+        // hash is unchanged.
+        let epoch = epoch_fixtures::fixture_epoch();
+        let blob = bincode::serialize(&epoch).unwrap();
+        let parsed: DeviceEpoch = bincode::deserialize(&blob).unwrap();
+        assert_eq!(parsed.labels, epoch.labels);
+        assert_eq!(
+            device_epoch_hash(epoch_fixtures::FIXTURE_CAP, &parsed),
+            device_epoch_hash(epoch_fixtures::FIXTURE_CAP, &epoch)
+        );
+        // Malformed lengths are an error, never a panic.
+        let short = bincode::serialize(&vec![0u8; 95]).unwrap();
+        assert!(bincode::deserialize::<SealedLabel>(&short).is_err());
+        let long = bincode::serialize(&vec![0u8; 97]).unwrap();
+        assert!(bincode::deserialize::<SealedLabel>(&long).is_err());
     }
 
     /// Negative vector: a genuine signature verifies, and changing ONE
@@ -898,23 +1350,28 @@ mod tests {
         );
     }
 
-    /// The encoding is injective for the label list: two label sets that
-    /// differ only in name bytes must not collide (the u64-LE
-    /// length-prefixing rule from the builders' shared convention).
+    /// The encoding is injective for the label list: two label sets
+    /// whose sealed bytes differ must not collide, and a missing entry
+    /// changes the image too (count is length-prefixed).
     #[test]
     fn epoch_labels_encoding_is_unambiguous() {
-        let mut a = epoch_fixtures::fixture_epoch();
+        let a = epoch_fixtures::fixture_epoch();
         let mut b = epoch_fixtures::fixture_epoch();
-        a.labels[0].1 = "ab".to_string();
-        a.labels[1].1 = "c".to_string();
-        b.labels[0].1 = "a".to_string();
-        b.labels[1].1 = "bc".to_string();
+        b.labels[0].1.nonce[0] ^= 1;
         assert_ne!(
             epoch_signing_bytes(epoch_fixtures::FIXTURE_CAP, &a),
             epoch_signing_bytes(epoch_fixtures::FIXTURE_CAP, &b),
-            "length-prefixed fields must never concatenate ambiguously"
+            "one changed ciphertext byte must change the image"
+        );
+        let mut c = epoch_fixtures::fixture_epoch();
+        c.labels.pop();
+        assert_ne!(
+            epoch_signing_bytes(epoch_fixtures::FIXTURE_CAP, &a),
+            epoch_signing_bytes(epoch_fixtures::FIXTURE_CAP, &c),
+            "a dropped label must change the image"
         );
     }
+
     use super::*;
 
     fn sample_record() -> Record {
@@ -1434,127 +1891,31 @@ mod tests {
         assert!(debug.contains("op_counter: 42"));
     }
 
-    fn sample_pairing_payload() -> PairingPayload {
-        PairingPayload {
-            recipient_pub: [1u8; 32],
-            nonce: [2u8; 12],
-            ct: vec![3, 4, 5, 6],
-            depositor_pub: [7u8; 32],
-            sig: vec![0x99; 64],
-        }
-    }
-
     #[test]
-    fn pairing_payload_round_trips_through_json() {
-        let payload = sample_pairing_payload();
-        let json = serde_json::to_string(&payload).expect("serialize");
-        let back: PairingPayload = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(back.recipient_pub, payload.recipient_pub);
-        assert_eq!(back.nonce, payload.nonce);
-        assert_eq!(back.ct, payload.ct);
-        assert_eq!(back.depositor_pub, payload.depositor_pub);
-        assert_eq!(back.sig, payload.sig);
-    }
-
-    #[test]
-    fn pairing_payload_debug_redacts_ct_and_sig() {
-        let payload = sample_pairing_payload();
-        let debug = format!("{:?}", payload);
-        assert!(!debug.contains("[3, 4, 5, 6]"));
-        assert!(!debug.contains("153, 153")); // 0x99 repeated
-        assert!(debug.contains("ct: <4 bytes>"));
-        assert!(debug.contains("sig: <64 bytes>"));
-        assert!(debug.contains("recipient_pub: <32 bytes>"));
-        assert!(debug.contains("depositor_pub: <32 bytes>"));
-    }
-
-    #[test]
-    fn pairing_deposit_bytes_is_deterministic_and_domain_separated() {
-        let payload = sample_pairing_payload();
-        let a = pairing_deposit_bytes(CAP_A, &payload);
-        let b = pairing_deposit_bytes(CAP_A, &payload);
-        assert_eq!(a, b);
-        assert!(a.starts_with(b"rvault-pairing-deposit-v1"));
-    }
-
-    #[test]
-    fn pairing_deposit_bytes_changes_across_buckets_and_fields() {
-        let payload = sample_pairing_payload();
-        assert_ne!(
-            pairing_deposit_bytes(CAP_A, &payload),
-            pairing_deposit_bytes(CAP_B, &payload)
-        );
-
-        let mut other_recipient = payload.clone();
-        other_recipient.recipient_pub[0] ^= 0xFF;
-        assert_ne!(
-            pairing_deposit_bytes(CAP_A, &payload),
-            pairing_deposit_bytes(CAP_A, &other_recipient)
-        );
-
-        let mut other_nonce = payload.clone();
-        other_nonce.nonce[0] ^= 0xFF;
-        assert_ne!(
-            pairing_deposit_bytes(CAP_A, &payload),
-            pairing_deposit_bytes(CAP_A, &other_nonce)
-        );
-
-        let mut other_depositor = payload.clone();
-        other_depositor.depositor_pub[0] ^= 0xFF;
-        assert_ne!(
-            pairing_deposit_bytes(CAP_A, &payload),
-            pairing_deposit_bytes(CAP_A, &other_depositor)
-        );
-
-        let mut other_ct = payload.clone();
-        other_ct.ct.push(0xAA);
-        assert_ne!(
-            pairing_deposit_bytes(CAP_A, &payload),
-            pairing_deposit_bytes(CAP_A, &other_ct)
-        );
-    }
-
-    /// `sig` must never be folded into its own signing bytes.
-    #[test]
-    fn pairing_deposit_bytes_does_not_depend_on_sig() {
-        let payload = sample_pairing_payload();
-        let mut other_sig = payload.clone();
-        other_sig.sig = vec![0x00; 64];
-        assert_eq!(
-            pairing_deposit_bytes(CAP_A, &payload),
-            pairing_deposit_bytes(CAP_A, &other_sig)
-        );
-    }
-
-    #[test]
-    fn pairing_fetch_bytes_is_deterministic_and_domain_separated() {
+    fn pairbox_signing_domains_do_not_collide_with_each_other_or_existing_domains() {
         let pk = [7u8; 32];
-        let a = pairing_fetch_bytes(CAP_A, &pk);
-        let b = pairing_fetch_bytes(CAP_A, &pk);
-        assert_eq!(a, b);
-        assert!(a.starts_with(b"rvault-pairing-fetch-v1"));
-
-        let other_pk = [8u8; 32];
-        assert_ne!(a, pairing_fetch_bytes(CAP_A, &other_pk));
-        assert_ne!(a, pairing_fetch_bytes(CAP_B, &pk));
-    }
-
-    #[test]
-    fn pairing_signing_domains_do_not_collide_with_each_other_or_existing_domains() {
-        let pk = [7u8; 32];
-        let payload = sample_pairing_payload();
+        let h = [9u8; 32];
         assert_ne!(
-            pairing_deposit_bytes(CAP_A, &payload),
-            pairing_fetch_bytes(CAP_A, &pk)
+            pairbox_write_bytes(&h, "join", &pk, b"x"),
+            pairbox_delete_bytes(&h, "join", &pk)
         );
         assert_ne!(
-            pairing_fetch_bytes(CAP_A, &pk),
+            pairbox_write_bytes(&h, "join", &pk, b"x"),
+            pairbox_fetch_bytes(&h, &pk)
+        );
+        assert_ne!(
+            pairbox_delete_bytes(&h, "join", &pk),
             authorize_device_bytes(CAP_A, &pk, 1)
         );
-        assert_ne!(pairing_fetch_bytes(CAP_A, &pk), bucket_create_bytes(&pk));
+        assert_ne!(pairbox_fetch_bytes(&h, &pk), bucket_create_bytes(&pk));
         assert_ne!(
-            pairing_deposit_bytes(CAP_A, &payload),
+            pairbox_write_bytes(&h, "join", &pk, b"x"),
             revoke_device_bytes(CAP_A, &pk, 1)
+        );
+        // and the slots are distinct within the write domain
+        assert_ne!(
+            pairbox_write_bytes(&h, "join", &pk, b"x"),
+            pairbox_write_bytes(&h, "reveal", &pk, b"x")
         );
     }
 
@@ -1678,7 +2039,7 @@ mod tests {
     fn queue_signing_domains_do_not_collide_with_each_other_or_existing_domains() {
         let pk = [7u8; 32];
         let delta = sample_queue_delta();
-        let payload = sample_pairing_payload();
+        let h = [9u8; 32];
         assert_ne!(
             queue_deposit_bytes(CAP_A, &delta),
             queue_fetch_bytes(CAP_A, &pk)
@@ -1694,11 +2055,8 @@ mod tests {
         );
         assert_ne!(
             queue_deposit_bytes(CAP_A, &delta),
-            pairing_deposit_bytes(CAP_A, &payload)
+            pairbox_write_bytes(&h, "deposit", &pk, b"x")
         );
-        assert_ne!(
-            queue_fetch_bytes(CAP_A, &pk),
-            pairing_fetch_bytes(CAP_A, &pk)
-        );
+        assert_ne!(queue_fetch_bytes(CAP_A, &pk), pairbox_fetch_bytes(&h, &pk));
     }
 }

@@ -53,7 +53,41 @@ pub fn add_login_json(v: &Vault, json: &str) -> Result<String> {
         url: r.url,
         notes: r.notes,
         totp,
+        conflict_of: None,
+        conflicted_at: None,
     })
+}
+
+/// Update a login in place (same id, version + 1). Every field is
+/// replaced: a missing/null `totp`/`url`/`notes` CLEARS the field, so
+/// Edit can empty a box. Concurrent edits on two devices surface as a
+/// conflict copy (kept, never dropped) on the next sync.
+pub fn update_login_json(v: &Vault, id: &str, json: &str) -> Result<()> {
+    let r: AddLoginReq = serde_json::from_str(json)?;
+    let totp = match r.totp.as_deref().filter(|s| !s.is_empty()) {
+        Some(t) => Some(rvault_core::totp::normalize_secret_or_uri(t, &r.title)?),
+        None => None,
+    };
+    v.update_login(
+        id,
+        Login {
+            title: r.title,
+            username: r.username,
+            password: r.password,
+            url: r.url,
+            notes: r.notes,
+            totp,
+            // A user edit is never itself a conflict copy.
+            conflict_of: None,
+            conflicted_at: None,
+        },
+    )?;
+    Ok(())
+}
+
+/// Delete an item (sealed delete marker, synced like any record).
+pub fn delete_item(v: &Vault, id: &str) -> Result<()> {
+    v.delete_item(id)
 }
 
 /// Non-secret summary of an item, for listings. Deliberately omits
@@ -68,6 +102,13 @@ struct ItemSummary<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     url: &'a Option<String>,
     has_totp: bool,
+    /// Set when this item is a recoverable conflict copy (decrypted from
+    /// the sealed body — never plaintext record metadata, so the server
+    /// can't learn which items conflicted).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conflict_of: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conflicted_at: Option<i64>,
 }
 
 /// Full item detail incl. secret fields, for `get`.
@@ -84,11 +125,23 @@ struct ItemDetail<'a> {
     notes: &'a Option<String>,
     totp: &'a Option<String>,
     has_totp: bool,
+    /// Set when this item is a recoverable conflict copy (decrypted from
+    /// the sealed body — never plaintext record metadata, so the server
+    /// can't learn which items conflicted).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conflict_of: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conflicted_at: Option<i64>,
 }
 
-fn summary(item: &Item) -> ItemSummary<'_> {
-    let ItemBody::Login(l) = &item.body;
-    ItemSummary {
+fn summary(item: &Item) -> Result<ItemSummary<'_>> {
+    // Core's `list` filters delete markers, so this can't fire in
+    // practice — but a panic across the FFI is never the answer: report
+    // it as the deleted-item error code.
+    let ItemBody::Login(l) = &item.body else {
+        return Err(Error::Deleted(item.id.clone()));
+    };
+    Ok(ItemSummary {
         id: &item.id,
         item_type: &item.item_type,
         version: item.version,
@@ -96,12 +149,16 @@ fn summary(item: &Item) -> ItemSummary<'_> {
         username: &l.username,
         url: &l.url,
         has_totp: l.totp.is_some(),
-    }
+        conflict_of: l.conflict_of.as_deref(),
+        conflicted_at: l.conflicted_at,
+    })
 }
 
-fn detail(item: &Item) -> ItemDetail<'_> {
-    let ItemBody::Login(l) = &item.body;
-    ItemDetail {
+fn detail(item: &Item) -> Result<ItemDetail<'_>> {
+    let ItemBody::Login(l) = &item.body else {
+        return Err(Error::Deleted(item.id.clone()));
+    };
+    Ok(ItemDetail {
         id: &item.id,
         item_type: &item.item_type,
         version: item.version,
@@ -112,21 +169,23 @@ fn detail(item: &Item) -> ItemDetail<'_> {
         notes: &l.notes,
         totp: &l.totp,
         has_totp: l.totp.is_some(),
-    }
+        conflict_of: l.conflict_of.as_deref(),
+        conflicted_at: l.conflicted_at,
+    })
 }
 
 /// List all items as a JSON array of secret-free summaries. Items sealed under
 /// an unheld key are skipped by the core `list` (non-fatal).
 pub fn list_json(v: &Vault) -> Result<String> {
     let items = v.list()?;
-    let out: Vec<ItemSummary> = items.iter().map(summary).collect();
+    let out: Vec<ItemSummary> = items.iter().map(summary).collect::<Result<Vec<_>>>()?;
     Ok(serde_json::to_string(&out)?)
 }
 
 /// Fetch one item by id as a full JSON object incl. secrets.
 pub fn get_json(v: &Vault, id: &str) -> Result<String> {
     let item = v.get(id)?;
-    Ok(serde_json::to_string(&detail(&item))?)
+    Ok(serde_json::to_string(&detail(&item)?)?)
 }
 
 /// Generate a random password of `len` characters. Does not require a vault.
@@ -191,9 +250,10 @@ pub fn sync_url(v: &Vault) -> Result<String> {
 // ---------------------------------------------------------------------------
 // Pairing (X3DH device onboarding) — the FFI only MARSHALS the ceremony; the
 // SAS comparison and the blind vault-key transfer stay entirely inside core.
-// The pairing codes and SAS strings are carried out-of-band by the user; this
-// layer never weakens that. The vault key never crosses the boundary — only
-// the opaque pairing codes and the 6-digit SAS do.
+// R6 (spec §6.5): only code1 is carried out-of-band (scanned, never typed);
+// the join, reveal, match confirmation and deposit all travel through the
+// token-keyed pairbox. The vault key never crosses the boundary — only the
+// pairing code and the four SAS words do.
 // ---------------------------------------------------------------------------
 
 /// Device A: begin a pairing ceremony. Returns `(code1, invite_state)` where
@@ -206,46 +266,76 @@ pub fn pair_invite(v: &Vault) -> Result<(String, PairingInviteState)> {
     Ok((code1, state))
 }
 
-/// Device A: given B's returned join code (`code2`), compute A's SAS for the
-/// user to compare against B's. Pure local computation — no network, no commit.
-pub fn pair_sas(v: &Vault, state: &PairingInviteState, code2: &str) -> Result<String> {
-    let join = PairingJoin::decode(code2)?;
-    v.pair_sas_for_join(state, &join)
+/// Device A: poll ONCE for B's join in the pairbox. `Ok(None)` while B
+/// hasn't joined yet (the app polls on a timer); when the join is present
+/// A's reveal is published and this returns `(join_handle, words)` — the
+/// four SAS words for A's screen.
+pub fn pair_poll_join(
+    v: &Vault,
+    state: &mut PairingInviteState,
+) -> Result<Option<(PairingJoin, String)>> {
+    v.pair_poll_join(state)
 }
 
-/// Device A: commit the pairing (authorize B into the bucket + deposit the
-/// X3DH-encrypted vault key). Hits the server internally. Callers must only
-/// reach here after the user has confirmed A's and B's SAS match.
-pub fn pair_approve(v: &Vault, state: &PairingInviteState, code2: &str) -> Result<()> {
-    let join = PairingJoin::decode(code2)?;
-    v.pair_approve(state, &join)
+/// Device A: commit the pairing — requires B's signed match confirmation
+/// (returns [`Error::PairingWaiting`] until B taps Match), then authorizes
+/// B (a device-chain op pre-genesis, an epoch post-genesis) and deposits
+/// the X3DH-encrypted vault key + capability into the pairbox. Callers
+/// must only reach here after the user has confirmed the words match.
+pub fn pair_approve(v: &Vault, state: &mut PairingInviteState, join: &PairingJoin) -> Result<()> {
+    v.pair_approve(state, join)
 }
 
-/// Device B: join a pairing invite (`code1`). Returns `(code2, sas,
-/// join_state)` — `code2` is the base32 join string to hand back to device A,
-/// `sas` is the 6-digit code B displays, and `join_state` must be resumed with
+/// Device B: join a pairing invite (`code1`). Posts B's join to the
+/// pairbox, waits for A's reveal, verifies the commitment, and returns
+/// `(join_state, words)` — the four SAS words B displays. `join_state`
+/// must be resumed with [`pair_confirm_match`] (the Match tap) and then
 /// [`pair_finish`] (which consumes it by value). No vault exists yet.
-pub fn pair_join(code1: &str) -> Result<(String, String, PairingJoinState)> {
-    let (join, sas, state) = Vault::pair_join(code1)?;
-    let code2 = join.encode()?;
-    Ok((code2, sas, state))
+pub fn pair_join(code1: &str) -> Result<(PairingJoinState, String)> {
+    let (state, words) = Vault::pair_join(code1)?;
+    Ok((state, words))
 }
 
-/// Device B: re-display the SAS from an existing join state (recomputed from
-/// the state, not stored) — same value [`pair_join`] returned.
+/// Device B: the Match tap — signs and posts the match confirmation. A
+/// refuses to deposit until it verifies.
+pub fn pair_confirm_match(state: &PairingJoinState) -> Result<()> {
+    Vault::pair_confirm_match(state)
+}
+
+/// Device B: re-display the word SAS from an existing join state
+/// (recomputed from the state, not stored) — same value [`pair_join`]
+/// returned.
 pub fn pair_join_sas(state: &PairingJoinState) -> String {
     state.sas()
 }
 
-/// Device B: finish the pairing — CONSUMES `state` by value (moved into
-/// `Vault::pair_finish`), creates the vault at `path` under `master_password`,
-/// and bootstrap-syncs. Returns `(vault, sync_note)`: `sync_note` is `""` when
-/// the bootstrap sync succeeded, or the (non-fatal) sync error string when it
-/// did not — pairing itself still succeeded in that case.
+/// Device A: burn the ceremony — Don't match, a closed sheet, or the app
+/// backgrounded mid-ceremony (R6 review, Victoria's screen rules). The
+/// delete tombstones the code server-side; a no-op once the deposit was
+/// committed. Best effort and idempotent.
+pub fn pair_cancel_invite(v: &Vault, state: &mut PairingInviteState) -> Result<()> {
+    v.pair_cancel_invite(state)
+}
+
+/// Device B: burn the ceremony — Don't match, a closed sheet, or
+/// backgrounding mid-ceremony. Same tombstone semantics; a no-op once the
+/// deposit has been fetched. Best effort and idempotent.
+pub fn pair_cancel_join(state: &mut PairingJoinState) -> Result<()> {
+    Vault::pair_cancel_join(state)
+}
+
+/// Device B: finish the pairing — creates the vault at `path` under
+/// `master_password` and bootstrap-syncs. Returns `(vault, sync_note)`:
+/// `sync_note` is `""` when the bootstrap sync succeeded, or the
+/// (non-fatal) sync error string when it did not — pairing itself still
+/// succeeded in that case. R6 (Victoria's WAITING semantics): returns
+/// [`Error::PairingWaiting`] while A has not deposited yet — the app
+/// re-calls this on a timer; the state is NOT consumed, so retrying is
+/// safe, and on success the state is marked so a later cancel is a no-op.
 pub fn pair_finish(
     path: &str,
     master_password: &[u8],
-    state: PairingJoinState,
+    state: &mut PairingJoinState,
 ) -> Result<(Box<Vault>, String)> {
     let (vault, bootstrap_sync) = Vault::pair_finish(Path::new(path), master_password, state)?;
     let sync_note = match bootstrap_sync {
