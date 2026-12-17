@@ -27,8 +27,10 @@ targets:
   RvaultApp:
     type: application
     platform: iOS
-    sources: [RvaultApp/Sources]
-    resources: [RvaultApp/Resources]
+    sources:
+      - RvaultApp/Sources
+      - path: RvaultApp/Resources
+        excludes: [Info.plist, "*.entitlements"]
     dependencies:
       - package: RvaultKit
       - target: RvaultAutoFill
@@ -42,8 +44,10 @@ targets:
   RvaultAutoFill:
     type: app-extension
     platform: iOS
-    sources: [RvaultAutoFill/Sources]
-    resources: [RvaultAutoFill/Resources]
+    sources:
+      - RvaultAutoFill/Sources
+      - path: RvaultAutoFill/Resources
+        excludes: [Info.plist, "*.entitlements"]
     dependencies:
       - package: RvaultKit
     settings:
