@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 import Foundation
 
 /// User-facing strings shared by the apps and both AutoFill extensions, so

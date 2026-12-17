@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! R1+R2 device-set epochs — client-side validation, admission and fork
 //! handling (spec §5.3, §5.4; implementation step E2).
 //!

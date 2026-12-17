@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The MAC'd control blob (finding R5, spec §4): one meta value that
 //! authenticates the vault's control metadata — the rotation cursor, the
 //! founder trust anchor, the sync repointing targets, and the locally

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! CLI integration tests for `rvault export kdbx` (R9 spec §2.1): typed
 //! double passphrase, count-only output (never a title, username, or item
 //! content — Thomas's never-print-secrets rule), overwrite refusal unless

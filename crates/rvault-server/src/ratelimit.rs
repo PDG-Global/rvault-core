@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Per-client-IP rate limiting (GCRA via `governor`), with a separate,
 //! much stricter quota for unauthenticated bucket creation.
 //!

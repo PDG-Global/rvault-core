@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Server-side epoch enforcement (R1/R2 E4, spec §5.3).
 //!
 //! Until a bucket has an epoch head the server authorizes writes from

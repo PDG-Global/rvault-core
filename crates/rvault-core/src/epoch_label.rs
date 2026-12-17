@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Sealed epoch labels (the E3-follow-up wire change, "option C": random
 //! nonce + carry-forward).
 //!

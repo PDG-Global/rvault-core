@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The one password/passphrase policy, shared by the master-password change
 //! and the KDBX export (R9 spec §3.4, Harry's must): a single core code path
 //! and a single core error ([`Error::WeakPassword`]) so the CLI, the FFI, and

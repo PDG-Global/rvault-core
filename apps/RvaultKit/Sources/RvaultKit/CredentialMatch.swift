@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 import Foundation
 
 /// Credential-matching logic shared by every platform's AutoFill/credential-

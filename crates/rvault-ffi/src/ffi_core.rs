@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The safe, panic-free-if-inputs-are-valid core wrapped by the C ABI. Every
 //! function here returns a `rvault_core::Result<T>`; the `c_api` layer maps that
 //! to an FFI code. Keeping the logic here (rather than in the `unsafe extern`

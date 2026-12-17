@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 use rvault_core::crypto::cipher::{generate_key, generate_nonce, Cipher};
 
 #[test]

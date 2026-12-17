@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! FFI error codes, a thread-local last-error message, and the mapping from
 //! `rvault_core::Error` to a stable integer code.
 //!

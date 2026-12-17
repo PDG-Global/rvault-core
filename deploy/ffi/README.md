@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # rvault-ffi build tooling
 
 Build artifacts for consuming `rvault-ffi` (the C ABI + Android JNI frontend

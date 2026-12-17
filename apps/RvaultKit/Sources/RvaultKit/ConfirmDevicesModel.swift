@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 import Foundation
 
 /// The "Confirm Your Devices" choices (R1+R2 genesis, §5.8). Nothing is

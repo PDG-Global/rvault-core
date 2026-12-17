@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `SyncClient` and `Vault::sync`: encrypted backup/restore against the
 //! blind rvault sync server.
 //!

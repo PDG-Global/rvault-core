@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # rvault iOS App (Sub-project I)
 
 A native, universal (iPhone + iPad) SwiftUI password manager built on the

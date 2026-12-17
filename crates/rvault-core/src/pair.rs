@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! X3DH device pairing + blind vault-key transfer (C2 Task 3).
 //!
 //! This is how a brand-new device (B) joins an existing vault's sync bucket

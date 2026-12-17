@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # rvault macOS App (Sub-project H)
 
 A native macOS 15+ menu-bar password manager built on the rvault G FFI

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The vault's key-wrapping-key (KWK) keyring: the multi-key store that makes
 //! key rotation possible while keeping a single master password.
 //!

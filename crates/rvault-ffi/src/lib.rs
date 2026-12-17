@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `rvault-ffi` — a C ABI over `rvault-core` for native apps (iOS/Android/etc).
 //!
 //! This crate is the client-side foundation all native front-ends build on. It

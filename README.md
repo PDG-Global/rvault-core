@@ -65,6 +65,6 @@ does not change the security model: the server is a blind relay either way.
 Dual-licensed:
 
 - **AGPL-3.0** for open-source use — see [LICENSE](LICENSE). Every source
-  file carries an `SPDX-License-Identifier: AGPL-3.0-only` header.
+  file carries an `SPDX-License-Identifier: AGPL-3.0-or-later` header.
 - **Commercial license** for proprietary use — see
   [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md).

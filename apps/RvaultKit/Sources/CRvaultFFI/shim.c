@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Empty translation unit: this target exists purely to re-export the
 // rvault_ffi.h C header (via shim.h/module.modulemap) and link against the
 // static library shipped in RvaultFFI.xcframework. Xcode's integrated

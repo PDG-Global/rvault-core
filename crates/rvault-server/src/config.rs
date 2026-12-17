@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Configuration for the `rvault-server` binary: an optional TOML file
 //! merged with CLI flags (flags always win). Nothing configured here is
 //! secret — `bind` and `db_path` are safe to log.

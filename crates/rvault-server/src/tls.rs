@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! TLS termination for rvault-server: static PEM certs and automatic ACME
 //! (Let's Encrypt, TLS-ALPN-01) on a single listener. Plain HTTP is handled
 //! by the caller (main.rs) via `axum::serve` and never reaches this module.

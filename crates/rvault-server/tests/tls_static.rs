@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! End-to-end: boot rvault-server with a static self-signed cert over TLS,
 //! then hit the bucket API via HTTPS with a client that trusts exactly that
 //! cert. Proves the static-TLS serve path handshakes and routes requests.
