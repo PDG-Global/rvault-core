@@ -13,6 +13,32 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  ffi-workspace-resolution:
+    name: build-apple.sh finds the workspace in both repo layouts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Public layout (crates/ at the repo root) resolves to the root
+        run: |
+          got="$(deploy/ffi/build-apple.sh --print-workspace)"
+          test "$got" = "$GITHUB_WORKSPACE" || { echo "expected $GITHUB_WORKSPACE, got $got"; exit 1; }
+      - name: Private layout (rvault/ subdir) resolves to rvault/
+        run: |
+          tmp="$(mktemp -d)"
+          mkdir -p "$tmp/deploy/ffi" "$tmp/rvault"
+          cp deploy/ffi/build-apple.sh "$tmp/deploy/ffi/"
+          touch "$tmp/rvault/Cargo.toml"
+          got="$("$tmp/deploy/ffi/build-apple.sh" --print-workspace)"
+          test "$got" = "$tmp/rvault" || { echo "expected $tmp/rvault, got $got"; exit 1; }
+      - name: Missing workspace fails loudly
+        run: |
+          tmp="$(mktemp -d)"
+          mkdir -p "$tmp/deploy/ffi"
+          cp deploy/ffi/build-apple.sh "$tmp/deploy/ffi/"
+          if "$tmp/deploy/ffi/build-apple.sh" --print-workspace; then
+            echo "expected failure with no workspace present"; exit 1
+          fi
+
   test:
     name: cargo test --workspace
     runs-on: ubuntu-latest

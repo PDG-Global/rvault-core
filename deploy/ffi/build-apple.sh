@@ -19,13 +19,37 @@
 set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly RVAULT_DIR="$(cd "${SCRIPT_DIR}/../../rvault" && pwd)"
+
+# Locate the Rust workspace in either repo layout: crates/ at the repo root
+# (public rvault-core), or under rvault/ (the private monorepo).
+resolve_rvault_dir() {
+  local base
+  base="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+  if [[ -f "${base}/Cargo.toml" ]]; then
+    printf '%s\n' "${base}"
+  elif [[ -f "${base}/rvault/Cargo.toml" ]]; then
+    printf '%s\n' "${base}/rvault"
+  else
+    echo "error: cannot locate the Rust workspace (no Cargo.toml at ${base} or ${base}/rvault)" >&2
+    return 1
+  fi
+}
+
+# NB: assign before `readonly` — `readonly VAR="$(...)"` masks the
+# substitution's exit status, which would let a failed resolution continue.
+RVAULT_DIR_RESOLVED="$(resolve_rvault_dir)"
+readonly RVAULT_DIR="${RVAULT_DIR_RESOLVED}"
 readonly TARGET_DIR="${RVAULT_DIR}/target"
 readonly OUT_DIR="${SCRIPT_DIR}"
 readonly XCFRAMEWORK="${OUT_DIR}/RvaultFFI.xcframework"
 readonly HEADER_DIR="${RVAULT_DIR}/crates/rvault-ffi/include"
 readonly LIB_NAME="librvault_ffi.a"
 readonly CRATE_NAME="rvault-ffi"
+
+if [[ "${1:-}" == "--print-workspace" ]]; then
+  echo "${RVAULT_DIR}"
+  exit 0
+fi
 
 readonly TARGET_MACOS_ARM="aarch64-apple-darwin"
 readonly TARGET_MACOS_X86="x86_64-apple-darwin"
