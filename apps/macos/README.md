@@ -155,7 +155,7 @@ unsigned local build; that is expected, not a bug.
 
 - **Zero-knowledge.** The server (and any intermediary) never sees
   plaintext vault contents or the master password; all encryption/decryption
-  happens client-side in the Rust core behind the FFI.
+  happens client-side via the vendored rvault/rvpn crypto behind the FFI.
   RvaultKit only ever sees ciphertext-adjacent structures and the decrypted
   values the FFI hands back for display/copy.
 - **Master password in the Keychain is opt-in only.** It is written to the

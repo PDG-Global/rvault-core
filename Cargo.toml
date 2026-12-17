@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2021"
 authors = ["PDG Global Limited"]
 license = "AGPL-3.0-only"
-repository = "https://github.com/PDG-Global/rvault-core"
+repository = "https://github.com/PDG-Global/rvault"
 rust-version = "1.89.0"  # libsqlite3-sys 0.39 (RUSTSEC-2026-0459) requires 1.89
 
 [workspace.dependencies]

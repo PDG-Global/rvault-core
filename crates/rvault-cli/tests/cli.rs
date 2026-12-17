@@ -786,8 +786,11 @@ fn sync_restores_records_pushed_by_the_original_vault() {
 /// literally passed as a `--` argument the way a user would copy/paste it,
 /// never touching the sync server.
 ///
-/// Returns B's `pair finish` stdout so callers can assert on the "Paired.
-/// Pulled N records." line themselves.
+/// R6 ceremony via the CLI: B's `pair join` blocks waiting for A's
+/// reveal, so it runs as a spawned child while `pair approve` (which
+/// publishes the reveal and waits for B's signed match) runs on this
+/// thread. Returns B's `pair finish` stdout so callers can assert on the
+/// "Paired. Pulled N records." line themselves.
 fn pair_devices(a: &str, b: &str) -> String {
     let invite = rvault()
         .args(["--vault", a, "pair", "invite"])
@@ -801,29 +804,19 @@ fn pair_devices(a: &str, b: &str) -> String {
     let code1 = String::from_utf8_lossy(&invite.stdout).trim().to_string();
     assert!(!code1.is_empty(), "pair invite printed no code1");
 
-    let join = rvault()
-        .args(["--vault", b, "pair", "join", &code1])
-        .output()
+    // B: join (posts the join slot, waits for A's reveal, prints its
+    // words, posts the signed match — all inside one blocking call).
+    let mut join_child = rvault()
+        .args(["--vault", b, "pair", "join", &code1, "--yes"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .unwrap();
-    assert!(
-        join.status.success(),
-        "pair join stderr: {}",
-        String::from_utf8_lossy(&join.stderr)
-    );
-    let join_stdout = String::from_utf8_lossy(&join.stdout).into_owned();
-    let mut join_lines = join_stdout.lines();
-    let code2 = join_lines
-        .next()
-        .expect("pair join must print code2 on its first stdout line")
-        .to_string();
-    let sas_b = join_lines
-        .next()
-        .expect("pair join must print B's SAS on its second stdout line")
-        .to_string();
-    assert!(sas_b.starts_with("SAS: "), "unexpected SAS line: {sas_b:?}");
 
+    // A: approve (polls the join, publishes the reveal, waits for B's
+    // match, authorizes + deposits).
     let approve = rvault()
-        .args(["--vault", a, "pair", "approve", &code2, "--yes"])
+        .args(["--vault", a, "pair", "approve", "--yes"])
         .output()
         .unwrap();
     assert!(
@@ -831,14 +824,26 @@ fn pair_devices(a: &str, b: &str) -> String {
         "pair approve stderr: {}",
         String::from_utf8_lossy(&approve.stderr)
     );
-    let approve_stdout = String::from_utf8_lossy(&approve.stdout).into_owned();
-    let sas_a = approve_stdout
+    let sas_a = String::from_utf8_lossy(&approve.stdout)
         .lines()
         .find(|l| l.starts_with("SAS: "))
-        .expect("pair approve must print A's SAS");
+        .expect("pair approve must print A's words")
+        .to_string();
+
+    let join = join_child.wait_with_output().unwrap();
+    assert!(
+        join.status.success(),
+        "pair join stderr: {}",
+        String::from_utf8_lossy(&join.stderr)
+    );
+    let sas_b = String::from_utf8_lossy(&join.stdout)
+        .lines()
+        .find(|l| l.starts_with("SAS: "))
+        .expect("pair join must print B's words")
+        .to_string();
     assert_eq!(
         sas_a, sas_b,
-        "A and B must display the identical SAS for a genuine, untampered pairing"
+        "A and B must display the identical words for a genuine, untampered pairing"
     );
 
     let finish = rvault()
@@ -1155,6 +1160,8 @@ fn pending_pairing_state_files_are_encrypted_not_cleartext() {
     );
     let code1 = String::from_utf8_lossy(&invite.stdout).trim().to_string();
 
+    // A's pending invite-state file exists between `pair invite` and
+    // `pair approve` — check it now (approve deletes it on exit).
     let invite_state_bytes = std::fs::read(format!("{a}.pair-invite.json")).unwrap();
     assert!(
         !invite_state_bytes
@@ -1165,25 +1172,35 @@ fn pending_pairing_state_files_are_encrypted_not_cleartext() {
     for field in ["signed_prekey", "\"capability\"", "\"token\""] {
         assert!(
             !contains_str(&invite_state_bytes, field),
-            "A's pending invite-state file must not expose the old cleartext field {field:?}"
+            "A's pending invite-state file must not expose the cleartext field {field:?}"
         );
     }
 
-    let join = rvault()
-        .args(["--vault", b, "pair", "join", &code1])
+    // R6: B's join blocks waiting for A's reveal — spawn it and drive A's
+    // approve (which publishes that reveal) on this thread.
+    let join_child = rvault()
+        .args(["--vault", b, "pair", "join", &code1, "--yes"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let approve = rvault()
+        .args(["--vault", a, "pair", "approve", "--yes"])
         .output()
         .unwrap();
     assert!(
+        approve.status.success(),
+        "approve stderr: {}",
+        String::from_utf8_lossy(&approve.stderr)
+    );
+    let join = join_child.wait_with_output().unwrap();
+    assert!(
         join.status.success(),
-        "stderr: {}",
+        "join stderr: {}",
         String::from_utf8_lossy(&join.stderr)
     );
-    let code2 = String::from_utf8_lossy(&join.stdout)
-        .lines()
-        .next()
-        .unwrap()
-        .to_string();
 
+    // B's pending join-state file exists now (post-reveal, pre-finish).
     let join_state_bytes = std::fs::read(format!("{b}.pair-join.json")).unwrap();
     assert!(
         !join_state_bytes
@@ -1194,48 +1211,40 @@ fn pending_pairing_state_files_are_encrypted_not_cleartext() {
     for field in [
         "b_identity_seed",
         "shared_secret",
+        "ephemeral_private",
         "\"capability\"",
         "\"token\"",
         "server_url",
     ] {
         assert!(
             !contains_str(&join_state_bytes, field),
-            "B's pending join-state file must not expose the old cleartext field {field:?}"
+            "B's pending join-state file must not expose the cleartext field {field:?}"
         );
     }
 
     // Complete the ceremony (also proves the sealed files were still
     // genuinely usable, not just "encrypted and therefore broken") and
     // sanity-check the capability we scanned for really was the live one.
-    let approve = rvault()
-        .args(["--vault", a, "pair", "approve", &code2, "--yes"])
-        .output()
-        .unwrap();
-    assert!(
-        approve.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&approve.stderr)
-    );
     let finish = rvault()
         .args(["--vault", b, "pair", "finish", "--yes"])
         .output()
         .unwrap();
     assert!(
         finish.status.success(),
-        "stderr: {}",
+        "finish stderr: {}",
         String::from_utf8_lossy(&finish.stderr)
     );
     let b_capability = read_meta_value(&path_b, "sync_capability").unwrap();
     assert_eq!(
         b_capability, capability,
-        "sanity: B ends up with the same bucket capability that was scanned for"
+        "sanity: B ends up with the same bucket capability A started with"
     );
+
+    // Both pending-state files are gone once consumed.
+    assert!(!std::path::Path::new(&format!("{a}.pair-invite.json")).exists());
+    assert!(!std::path::Path::new(&format!("{b}.pair-join.json")).exists());
 }
 
-/// The pending pairing-state file (device A's invite state, in this case)
-/// must be created with owner-only (0600) permissions on unix, not merely
-/// "eventually chmodded" — i.e. no window where it's readable more broadly.
-#[cfg(unix)]
 #[test]
 fn pending_pairing_state_file_is_owner_only_permissions() {
     use std::os::unix::fs::PermissionsExt;

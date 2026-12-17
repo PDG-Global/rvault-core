@@ -51,6 +51,14 @@ pub(crate) fn item_type_from_tag(tag: u8) -> Option<ItemType> {
     }
 }
 
+/// Sealed bodies are padded (with trailing spaces) to a multiple of
+/// this many bytes, so ciphertext length does not leak whether a record
+/// is an edit or a delete. 256 so a `Deleted` marker and a minimal
+/// login (all fields present but empty) land in the SAME first bucket —
+/// that pairing is pinned by
+/// `a_delete_and_a_minimal_login_seal_to_the_same_ciphertext_length`.
+pub const SEAL_PAD_BUCKET: usize = 256;
+
 fn aad_v2(id: &str, item_type: ItemType, version: u64) -> Vec<u8> {
     let mut aad = Vec::with_capacity(id.len() + 1 + 8);
     aad.extend_from_slice(id.as_bytes());
@@ -78,12 +86,26 @@ pub struct Login {
     pub notes: Option<String>,
     #[serde(default)]
     pub totp: Option<String>,
+    /// Set when this item is a recoverable CONFLICT COPY: the id of the
+    /// original login both devices edited from the same base. Inside the
+    /// sealed body on purpose (Thomas): as plaintext record metadata the
+    /// server would learn which items were edited on two devices and
+    /// when. Decrypted into `ItemSummary` on the device.
+    #[serde(default)]
+    pub conflict_of: Option<String>,
+    /// When the conflict copy was made (unix seconds).
+    #[serde(default)]
+    pub conflicted_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ItemBody {
     Login(Login),
+    /// Sealed delete marker (see [`Item::deleted`]): the delete syncs as
+    /// an ordinary versioned record write the server cannot distinguish
+    /// from an edit — no unauthenticated tombstone.
+    Deleted,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -103,9 +125,27 @@ impl Item {
             body: ItemBody::Login(login),
         }
     }
+
+    /// A sealed delete marker for `id` at `version`: an ordinary
+    /// versioned record whose sealed body is the `Deleted` marker. Peers
+    /// keep the sealed marker row as their version memory (so a stale
+    /// record can never resurrect the item) but hide it from get/list.
+    pub fn deleted(id: &str, version: u64) -> Self {
+        Item {
+            id: id.to_string(),
+            item_type: ItemType::Login,
+            version,
+            body: ItemBody::Deleted,
+        }
+    }
+
+    pub fn is_deleted(&self) -> bool {
+        matches!(self.body, ItemBody::Deleted)
+    }
     pub fn title(&self) -> &str {
         match &self.body {
             ItemBody::Login(l) => &l.title,
+            ItemBody::Deleted => "(deleted)",
         }
     }
     /// Seals the item under vault key `vk`, recording `key_id` (which key
@@ -116,7 +156,35 @@ impl Item {
     /// single-key vault.
     pub fn seal(&self, vk: &VaultKey, key_id: [u8; 16]) -> Result<SealedItem> {
         // Serialized plaintext contains the cleartext password; zeroize on drop.
-        let plaintext = Zeroizing::new(serde_json::to_vec(&self.body)?);
+        // Padded with trailing spaces (valid JSON, ignored on parse) to a
+        // fixed bucket, so a short `Deleted` marker and a minimal login
+        // seal to the SAME ciphertext length — the server must not tell a
+        // delete from an edit by size (Thomas).
+        //
+        // Two-pass, and pass 1 never buffers plaintext (Thomas's
+        // follow-up): a counting writer learns the serialized length
+        // while keeping NOTHING — a buffering probe Vec would leave
+        // unzeroed copies behind on every reallocation, the very problem
+        // the two-pass shape was meant to kill. Pass 2 serializes into a
+        // buffer pre-sized to the padded length, so no reallocation (and
+        // no unzeroed copy) ever happens there either.
+        struct CountingWriter(usize);
+        impl std::io::Write for CountingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0 += buf.len();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut counter = CountingWriter(0);
+        serde_json::to_writer(&mut counter, &self.body)?;
+        let len = counter.0;
+        let padded_len = len.div_ceil(SEAL_PAD_BUCKET) * SEAL_PAD_BUCKET;
+        let mut plaintext = Zeroizing::new(Vec::with_capacity(padded_len));
+        serde_json::to_writer(&mut *plaintext, &self.body)?;
+        plaintext.resize(padded_len, b' ');
         let cipher = Cipher::new(vk.as_bytes());
         let nonce = generate_nonce();
         let aad = aad_v3(&self.id, self.item_type, self.version, &key_id);
@@ -216,6 +284,8 @@ mod tests {
             url: Some("https://github.com".into()),
             notes: None,
             totp: None,
+            conflict_of: None,
+            conflicted_at: None,
         });
         let sealed = item.seal(&vk, [0u8; 16]).unwrap();
         assert!(!sealed.ct.is_empty());
@@ -223,6 +293,7 @@ mod tests {
         assert_eq!(opened.id, item.id);
         match opened.body {
             ItemBody::Login(l) => assert_eq!(l.password, "hunter2"),
+            ItemBody::Deleted => panic!("not a delete marker"),
         }
     }
     #[test]
@@ -236,6 +307,8 @@ mod tests {
             url: None,
             notes: None,
             totp: None,
+            conflict_of: None,
+            conflicted_at: None,
         })
         .seal(&vk, [0u8; 16])
         .unwrap();
@@ -248,6 +321,7 @@ mod tests {
         let body: ItemBody = serde_json::from_slice(legacy).unwrap();
         match body {
             ItemBody::Login(l) => assert!(l.totp.is_none()),
+            ItemBody::Deleted => panic!("not a delete marker"),
         }
     }
 }
@@ -264,6 +338,8 @@ mod aead_v2_tests {
             url: None,
             notes: None,
             totp: None,
+            conflict_of: None,
+            conflicted_at: None,
         })
     }
     // helper: seal an item the OLD way (v1, AAD = id only) to simulate a legacy vault

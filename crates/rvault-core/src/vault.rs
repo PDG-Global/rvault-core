@@ -437,12 +437,170 @@ impl Vault {
         Ok(id)
     }
 
+    /// Keeps the locally-held, unpushed version of `original_id` as a
+    /// recoverable conflict copy: a NEW item id, sealed and pushed like
+    /// any normal item (Thomas's rule — the copy must survive this
+    /// device dying; only the edit-base map stays local). The copy
+    /// carries `conflict_of`/`conflicted_at` INSIDE the sealed body, so
+    /// the server never learns which items conflicted.
+    pub(crate) fn prepare_conflict_copy(&self, original_id: &str) -> Result<Option<SealedItem>> {
+        let sealed: SealedItem = self
+            .store
+            .get(original_id)?
+            .ok_or_else(|| Error::NotFound(original_id.to_string()))?;
+        let local = sealed.open(self.require_key(&sealed.key_id)?)?;
+        let crate::item::ItemBody::Login(mut login) = local.body else {
+            // A losing DELETE has no content to keep: the intent is
+            // discarded (deleting again is cheap and unambiguous).
+            return Ok(None);
+        };
+        login.conflict_of = Some(original_id.to_string());
+        login.conflicted_at = Some(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0),
+        );
+        let copy = Item::new_login(login);
+        let (key_id, vk) = self.keyring.current_key();
+        Ok(Some(copy.seal(vk, *key_id)?))
+    }
+
+    /// The local edit-base map: `id → base_version` for every edit or
+    /// delete not yet confirmed pushed. It is local sealed-vault state —
+    /// never synced (only the conflict COPY syncs, as a normal item).
+    pub(crate) const META_EDIT_BASES: &'static str = "rvault.sync.edit_bases";
+
+    fn edit_bases(&self) -> Result<std::collections::HashMap<String, u64>> {
+        match self.store.get_meta(Self::META_EDIT_BASES)? {
+            Some(raw) => Ok(serde_json::from_slice(&raw)?),
+            None => Ok(std::collections::HashMap::new()),
+        }
+    }
+
+    fn edit_bases_conn(
+        &self,
+        conn: &rusqlite::Connection,
+    ) -> Result<std::collections::HashMap<String, u64>> {
+        match crate::store::get_meta_conn(conn, Self::META_EDIT_BASES)? {
+            Some(raw) => Ok(serde_json::from_slice(&raw)?),
+            None => Ok(std::collections::HashMap::new()),
+        }
+    }
+
+    fn edit_bases_store(&self, map: &std::collections::HashMap<String, u64>) -> Result<()> {
+        self.store
+            .put_meta(Self::META_EDIT_BASES, &serde_json::to_vec(map)?)
+    }
+
+    fn edit_bases_store_conn(
+        &self,
+        conn: &rusqlite::Connection,
+        map: &std::collections::HashMap<String, u64>,
+    ) -> Result<()> {
+        crate::store::put_meta_conn(conn, Self::META_EDIT_BASES, &serde_json::to_vec(map)?)
+    }
+
+    fn edit_base_set(&self, id: &str, base: u64) -> Result<()> {
+        let mut map = self.edit_bases()?;
+        map.insert(id.to_string(), base);
+        self.edit_bases_store(&map)
+    }
+
+    /// The base version of an unpushed edit/delete for `id`, if any.
+    pub(crate) fn edit_base(&self, id: &str) -> Result<Option<u64>> {
+        Ok(self.edit_bases()?.get(id).copied())
+    }
+
+    /// Clears `id`'s marker: its edit is confirmed (pushed, or resolved
+    /// as a conflict copy).
+    pub(crate) fn edit_base_clear(&self, id: &str) -> Result<()> {
+        let mut map = self.edit_bases()?;
+        if map.remove(id).is_some() {
+            self.edit_bases_store(&map)?;
+        }
+        Ok(())
+    }
+
+    /// Edits a login in place: re-seals the SAME id with the new body at
+    /// `version + 1`, through the normal versioned record sync. The edit
+    /// is marked as unpushed (`id → base` in the edit-base map) so the
+    /// pull path can detect a concurrent edit from the same base and keep
+    /// this one as a recoverable conflict copy instead of silently
+    /// dropping it. Every field is replaced (a cleared field is sent as
+    /// `None` and stays cleared — no merge logic can resurrect it).
+    /// Writes are blocked in the Tampered state, same as `add_login`.
+    pub fn update_login(&self, id: &str, login: Login) -> Result<u64> {
+        self.require_control_ok()?;
+        let current = self.get(id)?; // Deleted → Error::Deleted
+        let crate::item::ItemBody::Login(_) = current.body else {
+            return Err(Error::Storage(format!("update_login: {id} is not a login")));
+        };
+        // Keep the FIRST base and collapse unpushed edits onto one
+        // version (Thomas's blocker): a second offline edit re-seals at
+        // `base + 1`, not `current + 1` — otherwise two local edits
+        // before a sync reach v3, the server accepts 3 > 2 over another
+        // device's v2, and that device's edit vanishes with no conflict
+        // copy anywhere.
+        let base = self.edit_base(id)?.unwrap_or(current.version);
+        let next = base + 1;
+        let item = Item {
+            id: id.to_string(),
+            item_type: current.item_type,
+            version: next,
+            body: crate::item::ItemBody::Login(login),
+        };
+        let (key_id, vk) = self.keyring.current_key();
+        let sealed = item.seal(vk, *key_id)?;
+        // The edit and its marker commit together (Thomas): a crash
+        // between them would leave an unmarked edit that wins or loses
+        // by plain last-writer-wins — the silent drop this prevents.
+        self.store.atomic(|conn| {
+            crate::store::upsert_conn(conn, &sealed)?;
+            let mut map = self.edit_bases_conn(conn)?;
+            map.entry(id.to_string()).or_insert(base);
+            self.edit_bases_store_conn(conn, &map)
+        })?;
+        Ok(next)
+    }
+
+    /// Deletes an item: re-seals the SAME id as a [`ItemBody::Deleted`]
+    /// marker at `version + 1` — an ordinary versioned record write the
+    /// server cannot distinguish from an edit (no unauthenticated
+    /// tombstone, and padding hides the size). The sealed marker row is
+    /// kept locally as the version memory, so a stale record can never
+    /// resurrect the item. Deleting an already-deleted item is the
+    /// distinct [`Error::Deleted`]. Writes are blocked in Tampered.
+    pub fn delete_item(&self, id: &str) -> Result<()> {
+        self.require_control_ok()?;
+        let current = self.get(id)?; // Deleted → Error::Deleted
+                                     // Keep the first base and collapse to `base + 1`, exactly like
+                                     // `update_login` (an edit-then-delete before a sync must still
+                                     // land at the same version any peer would race).
+        let base = self.edit_base(id)?.unwrap_or(current.version);
+        let marker = Item::deleted(id, base + 1);
+        let (key_id, vk) = self.keyring.current_key();
+        let sealed = marker.seal(vk, *key_id)?;
+        // The delete and its marker commit together (see update_login).
+        self.store.atomic(|conn| {
+            crate::store::upsert_conn(conn, &sealed)?;
+            let mut map = self.edit_bases_conn(conn)?;
+            map.entry(id.to_string()).or_insert(base);
+            self.edit_bases_store_conn(conn, &map)
+        })?;
+        Ok(())
+    }
+
     pub fn get(&self, id: &str) -> Result<Item> {
         let sealed: SealedItem = self
             .store
             .get(id)?
             .ok_or_else(|| Error::NotFound(id.to_string()))?;
-        sealed.open(self.require_key(&sealed.key_id)?)
+        let item = sealed.open(self.require_key(&sealed.key_id)?)?;
+        if item.is_deleted() {
+            return Err(Error::Deleted(id.to_string()));
+        }
+        Ok(item)
     }
 
     /// List every item this device can currently open. Items sealed under a
@@ -459,7 +617,15 @@ impl Vault {
         let mut skipped = 0usize;
         for sealed in self.store.list()? {
             match self.key_for(&sealed.key_id) {
-                Some(vk) => items.push(sealed.open(vk)?),
+                Some(vk) => {
+                    let item = sealed.open(vk)?;
+                    // Sealed delete markers stay in the store as the
+                    // version memory against resurrection, but they are
+                    // not listable items.
+                    if !item.is_deleted() {
+                        items.push(item);
+                    }
+                }
                 None => skipped += 1,
             }
         }
@@ -471,7 +637,9 @@ impl Vault {
 
     pub fn totp_code(&self, id: &str) -> Result<Option<crate::totp::TotpCode>> {
         let item = self.get(id)?;
-        let crate::item::ItemBody::Login(l) = &item.body;
+        let crate::item::ItemBody::Login(l) = &item.body else {
+            return Ok(None);
+        };
         match &l.totp {
             Some(uri) => Ok(Some(crate::totp::current_code(uri)?)),
             None => Ok(None),
@@ -540,8 +708,10 @@ impl Vault {
             };
             match item.body {
                 crate::item::ItemBody::Login(l) => logins.push(l),
-                #[allow(unreachable_patterns)]
-                _ => skipped += 1,
+                // A delete marker is NOT missing data: skipping it
+                // silently keeps `skipped` as the R9 integrity signal
+                // (Thomas — it must only ever mean real data loss).
+                crate::item::ItemBody::Deleted => {}
             }
         }
         Ok(ExportSelection { logins, skipped })
@@ -1001,6 +1171,8 @@ mod tests {
                 url: None,
                 notes: None,
                 totp: None,
+                conflict_of: None,
+                conflicted_at: None,
             })
             .unwrap()
         };
@@ -1075,6 +1247,8 @@ mod tests {
             url: None,
             notes: None,
             totp: None,
+            conflict_of: None,
+            conflicted_at: None,
         })
         .unwrap();
         v.add_login(Login {
@@ -1084,6 +1258,8 @@ mod tests {
             url: None,
             notes: Some("[folder] Work/Infra\n[custom] tier: gold".into()),
             totp: Some("otpauth://totp/B:u?secret=JBSWY3DPEHPK3PXP&issuer=B".into()),
+            conflict_of: None,
+            conflicted_at: None,
         })
         .unwrap();
         // A row sealed under a key_id this device does not hold: skipped.
@@ -1135,6 +1311,8 @@ mod rotation_tests {
             url: None,
             notes: None,
             totp: None,
+            conflict_of: None,
+            conflicted_at: None,
         }
     }
 
@@ -1497,6 +1675,8 @@ mod migration_tests {
             url: None,
             notes: None,
             totp: None,
+            conflict_of: None,
+            conflicted_at: None,
         }
     }
 
@@ -1893,6 +2073,8 @@ mod password_change_tests {
             url: None,
             notes: None,
             totp: None,
+            conflict_of: None,
+            conflicted_at: None,
         }
     }
 
@@ -2298,6 +2480,8 @@ mod biometric_tests {
                 url: None,
                 notes: None,
                 totp: None,
+                conflict_of: None,
+                conflicted_at: None,
             })
             .unwrap();
             v.export_kwk_wrapped_for_keychain(b"master-pw-1234", SECRET)
@@ -2445,6 +2629,8 @@ mod sync_isolation_tests {
             url: None,
             notes: None,
             totp: None,
+            conflict_of: None,
+            conflicted_at: None,
         })
         .unwrap();
         let first = v.sync(&url).unwrap();
@@ -2502,6 +2688,8 @@ mod export_selection_r9c_tests {
             url: None,
             notes: None,
             totp: None,
+            conflict_of: None,
+            conflicted_at: None,
         })
         .unwrap();
         // A row a future second ItemType writes: unknown tag, arbitrary body.
@@ -2531,6 +2719,8 @@ mod control_blob_tests {
             url: None,
             notes: None,
             totp: None,
+            conflict_of: None,
+            conflicted_at: None,
         }
     }
 
@@ -2582,7 +2772,7 @@ mod control_blob_tests {
     }
 
     /// Tampered means READ AND EXPORT ONLY: entry edits and biometric
-    /// enable fail closed too (Thomas, #22 review — edits to a vault that
+    /// enable fail closed too (Thomas's review — edits to a vault that
     /// is about to be abandoned only get lost).
     #[test]
     fn tampered_vault_refuses_entry_edits_and_biometric_enable() {
@@ -2621,6 +2811,138 @@ mod control_blob_tests {
             v.revoke_device(&[9u8; 32]),
             Err(Error::ControlTampered)
         ));
+        // Update and delete are writes: both fail closed too (Thomas).
+        assert!(matches!(
+            v.update_login(&id, login("A2")),
+            Err(Error::ControlTampered)
+        ));
+        assert!(matches!(v.delete_item(&id), Err(Error::ControlTampered)));
+    }
+
+    #[test]
+    fn a_deleted_item_exports_cleanly_with_zero_skipped() {
+        // Thomas: a delete marker counted as "skipped" would make the R9
+        // integrity warning fire on ordinary deletes — it must only mean
+        // real missing data.
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = Vault::create(&dir.path().join("v.db"), b"pw").unwrap();
+        let keep = v.add_login(login("Keep")).unwrap();
+        let drop_id = v.add_login(login("Drop")).unwrap();
+        v.delete_item(&drop_id).unwrap();
+        let sel = v.exportable_logins().unwrap();
+        assert_eq!(sel.skipped, 0, "a delete is not missing data");
+        assert_eq!(sel.logins.len(), 1);
+        assert_eq!(sel.logins[0].title, "Keep");
+        assert_eq!(v.get(&keep).unwrap().title(), "Keep");
+    }
+
+    #[test]
+    fn update_login_and_delete_write_the_item_and_its_marker_together() {
+        // Thomas's arm (atomicity, gate): the sealed item and its edit
+        // marker must commit in ONE Store::atomic — a crash between them
+        // would leave an unmarked edit that wins or loses by plain
+        // last-writer-wins (the silent drop the marker exists to prevent).
+        // Injected failure: SQLite triggers abort the marker write
+        // mid-operation; the item write must roll back with it.
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = Vault::create(&dir.path().join("v.db"), b"pw").unwrap();
+        let id = v.add_login(login("Original")).unwrap();
+        v.store()
+            .atomic(|conn| {
+                conn.execute(
+                    "CREATE TRIGGER inject_marker_fail_insert BEFORE INSERT ON meta \
+                     WHEN NEW.key = 'rvault.sync.edit_bases' \
+                     BEGIN SELECT RAISE(ABORT, 'injected'); END",
+                    [],
+                )?;
+                conn.execute(
+                    "CREATE TRIGGER inject_marker_fail_update BEFORE UPDATE ON meta \
+                     WHEN NEW.key = 'rvault.sync.edit_bases' \
+                     BEGIN SELECT RAISE(ABORT, 'injected'); END",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        v.update_login(&id, login("Renamed"))
+            .expect_err("the injected marker failure must fail the edit");
+        let got = v.get(&id).unwrap();
+        assert_eq!(
+            got.title(),
+            "Original",
+            "the item rolled back with its marker"
+        );
+        assert_eq!(got.version, 1, "no half-written version");
+        assert!(
+            v.edit_bases().unwrap().is_empty(),
+            "no marker without its item"
+        );
+        v.delete_item(&id)
+            .expect_err("the injected marker failure must fail the delete");
+        let got = v.get(&id).unwrap();
+        assert_eq!(got.title(), "Original", "the delete rolled back too");
+        assert_eq!(got.version, 1);
+        assert!(v.edit_bases().unwrap().is_empty());
+    }
+
+    #[test]
+    fn update_and_delete_round_trip_and_double_delete_is_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = Vault::create(&dir.path().join("v.db"), b"pw").unwrap();
+        let id = v.add_login(login("Original")).unwrap();
+        // Update in place: same id, version bumps, new body wins.
+        let v2 = v.update_login(&id, login("Renamed")).unwrap();
+        assert_eq!(v2, 2);
+        let got = v.get(&id).unwrap();
+        assert_eq!(got.title(), "Renamed");
+        assert_eq!(got.version, 2);
+        // Update on a missing id is NotFound.
+        assert!(matches!(
+            v.update_login("nope", login("X")),
+            Err(Error::NotFound(_))
+        ));
+        // Delete: get/list hide it, the store keeps the marker row.
+        v.delete_item(&id).unwrap();
+        assert!(matches!(v.get(&id), Err(Error::Deleted(_))));
+        assert!(v.list().unwrap().is_empty());
+        assert!(v.store().get(&id).unwrap().is_some());
+        // Double delete is the distinct Deleted error.
+        assert!(matches!(v.delete_item(&id), Err(Error::Deleted(_))));
+        // And update of a deleted item is Deleted, not a resurrect.
+        assert!(matches!(
+            v.update_login(&id, login("Zombie")),
+            Err(Error::Deleted(_))
+        ));
+        assert!(v.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_delete_and_a_minimal_login_seal_to_the_same_ciphertext_length() {
+        // Thomas: an empty Deleted body would otherwise seal to a much
+        // shorter ciphertext than a login, letting the server tell a
+        // delete from an edit by size. Padding puts both in the same
+        // bucket.
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = Vault::create(&dir.path().join("v.db"), b"pw").unwrap();
+        let id = v
+            .add_login(Login {
+                title: String::new(),
+                username: String::new(),
+                password: String::new(),
+                url: None,
+                notes: None,
+                totp: None,
+                conflict_of: None,
+                conflicted_at: None,
+            })
+            .unwrap();
+        let login_ct_len = v.store().get(&id).unwrap().unwrap().ct.len();
+        v.delete_item(&id).unwrap();
+        let marker_ct_len = v.store().get(&id).unwrap().unwrap().ct.len();
+        assert_eq!(
+            login_ct_len, marker_ct_len,
+            "a delete is indistinguishable from a minimal login by size"
+        );
     }
 
     #[test]

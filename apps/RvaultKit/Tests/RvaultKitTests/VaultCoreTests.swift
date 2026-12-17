@@ -24,6 +24,34 @@ final class VaultCoreTests: XCTestCase {
         await vault.close()
     }
 
+    func testUpdateClearsFieldsAndDeleteRemovesTheItem() async throws {
+        let path = tempPath()
+        try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let vault = try await Vault.create(path: path, masterPassword: Array("correct horse".utf8))
+        let id = try await vault.addLogin(NewLogin(title: "GitHub", username: "jez", password: "one",
+                                                   url: "https://github.com", notes: "n", totp: nil))
+        // Every field is replaced; a nil url/notes clears it.
+        try await vault.updateLogin(id: id, NewLogin(title: "GitHub (work)", username: "jez", password: "two"))
+        let edited = try await vault.get(id: id)
+        XCTAssertEqual(edited.title, "GitHub (work)")
+        XCTAssertEqual(edited.password, "two")
+        XCTAssertNil(edited.url)
+        XCTAssertNil(edited.notes)
+        XCTAssertNil(edited.conflict_of)
+        let listed = try await vault.list()
+        XCTAssertFalse(listed[0].isConflictCopy)
+
+        try await vault.deleteItem(id: id)
+        let afterDelete = try await vault.list()
+        XCTAssertTrue(afterDelete.isEmpty)
+        // Editing or deleting it again reports "deleted", never Tampered.
+        do { try await vault.updateLogin(id: id, NewLogin(title: "x", username: "y", password: "z")); XCTFail("expected deleted") }
+        catch let e as RvaultError { XCTAssertTrue(e.isDeleted, "\(e)"); XCTAssertFalse(e.isControlTampered) }
+        do { try await vault.deleteItem(id: id); XCTFail("expected deleted") }
+        catch let e as RvaultError { XCTAssertTrue(e.isDeleted, "\(e)") }
+        await vault.close()
+    }
+
     func testOpenWrongPasswordFails() async throws {
         let path = tempPath()
         try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)

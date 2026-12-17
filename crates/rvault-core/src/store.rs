@@ -52,6 +52,27 @@ impl Store {
         )?;
         Ok(())
     }
+
+    /// Runs `f` inside ONE immediate transaction on the shared
+    /// connection — COMMIT on success, ROLLBACK on error. Use for writes
+    /// that must commit together (e.g. the epoch cursor and its history
+    /// row: a crash between them must never leave a current epoch with
+    /// no history row). Must NOT nest inside [`Store::transaction`] or
+    /// another `atomic`; `f` uses the raw [`Connection`], so helpers
+    /// taking `&Store` cannot be called from inside.
+    pub fn atomic(&self, f: impl FnOnce(&Connection) -> Result<()>) -> Result<()> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        match f(&self.conn) {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
     /// Delete a meta row (idempotent — deleting an absent key is a no-op, not
     /// an error). Used by key rotation to clear its in-progress marker on
     /// commit.
@@ -163,11 +184,7 @@ impl Store {
     }
 
     pub fn upsert(&self, s: &SealedItem) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO items(id,item_type,version,nonce,ct,key_id) VALUES(?1,?2,?3,?4,?5,?6)
-             ON CONFLICT(id) DO UPDATE SET item_type=excluded.item_type, version=excluded.version, nonce=excluded.nonce, ct=excluded.ct, key_id=excluded.key_id",
-            params![s.id, item_type_str(s.item_type), s.version as i64, s.nonce.to_vec(), s.ct, s.key_id.to_vec()])?;
-        Ok(())
+        upsert_conn(&self.conn, s)
     }
 
     /// Upsert a batch of sealed items atomically: all writes happen inside a
@@ -361,6 +378,37 @@ impl StoreTx<'_> {
     }
 }
 
+/// Connection-level item upsert, for use inside [`Store::atomic`] (an
+/// edit and its conflict marker, or a conflict copy + adoption + marker
+/// clear, must commit together — a crash between them would silently
+/// drop a concurrent edit).
+pub(crate) fn upsert_conn(conn: &Connection, s: &SealedItem) -> Result<()> {
+    conn.execute(
+        "INSERT INTO items(id,item_type,version,nonce,ct,key_id) VALUES(?1,?2,?3,?4,?5,?6)
+         ON CONFLICT(id) DO UPDATE SET item_type=excluded.item_type, version=excluded.version, nonce=excluded.nonce, ct=excluded.ct, key_id=excluded.key_id",
+        params![s.id, item_type_str(s.item_type), s.version as i64, s.nonce.to_vec(), s.ct, s.key_id.to_vec()])?;
+    Ok(())
+}
+
+/// Connection-level meta read, for use inside [`Store::atomic`].
+pub(crate) fn get_meta_conn(conn: &Connection, key: &str) -> Result<Option<Vec<u8>>> {
+    Ok(conn
+        .query_row("SELECT value FROM meta WHERE key=?1", params![key], |r| {
+            r.get::<_, Vec<u8>>(0)
+        })
+        .optional()?)
+}
+
+/// Connection-level meta write, for use inside [`Store::atomic`].
+pub(crate) fn put_meta_conn(conn: &Connection, key: &str, value: &[u8]) -> Result<()> {
+    conn.execute(
+        "INSERT INTO meta(key,value) VALUES(?1,?2)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
 fn item_type_str(t: ItemType) -> &'static str {
     match t {
         ItemType::Login => "login",
@@ -417,6 +465,33 @@ mod tests {
     use super::*;
     use crate::{Item, Login, VaultKey};
     #[test]
+    fn atomic_commits_together_and_rolls_back_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("v.db")).unwrap();
+        // Success: both writes persist.
+        store
+            .atomic(|conn| {
+                conn.execute("INSERT INTO meta(key,value) VALUES('k1', X'01')", [])?;
+                conn.execute("INSERT INTO meta(key,value) VALUES('k2', X'02')", [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(store.get_meta("k1").unwrap().is_some());
+        assert!(store.get_meta("k2").unwrap().is_some());
+        // Error after a write: the write rolls back too — the pair never
+        // commits half-way (a crash must not leave a current epoch with
+        // no history row).
+        let err = store
+            .atomic(|conn| {
+                conn.execute("INSERT INTO meta(key,value) VALUES('k3', X'03')", [])?;
+                Err(crate::error::Error::Storage("boom".into()))
+            })
+            .unwrap_err();
+        assert!(matches!(err, crate::error::Error::Storage(_)));
+        assert!(store.get_meta("k3").unwrap().is_none());
+    }
+
+    #[test]
     fn upsert_get_list() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("v.db")).unwrap();
@@ -428,6 +503,8 @@ mod tests {
             url: None,
             notes: None,
             totp: None,
+            conflict_of: None,
+            conflicted_at: None,
         })
         .seal(&vk, [0u8; 16])
         .unwrap();
@@ -467,6 +544,8 @@ mod tests {
                     url: None,
                     notes: None,
                     totp: None,
+                    conflict_of: None,
+                    conflicted_at: None,
                 })
                 .seal(&vk, [0u8; 16])
                 .unwrap()
@@ -491,6 +570,8 @@ mod tests {
             url: None,
             notes: None,
             totp: None,
+            conflict_of: None,
+            conflicted_at: None,
         })
         .seal(&vk, [7u8; 16])
         .unwrap();
@@ -580,6 +661,8 @@ mod tests {
             url: None,
             notes: None,
             totp: None,
+            conflict_of: None,
+            conflicted_at: None,
         })
         .seal(&vk, [0u8; 16])
         .unwrap();
@@ -595,6 +678,8 @@ mod tests {
             url: None,
             notes: None,
             totp: None,
+            conflict_of: None,
+            conflicted_at: None,
         }))
         .unwrap();
         use ratchet_crypto::cipher::{generate_nonce, Cipher};

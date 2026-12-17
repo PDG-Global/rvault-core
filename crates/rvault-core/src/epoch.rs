@@ -42,9 +42,8 @@ use crate::error::{Error, Result};
 use crate::store::Store;
 use crate::vault::Vault;
 use ratchet_crypto::{Signature, VerifyingKey};
-use rvault_proto::{
-    device_epoch_hash, epoch_signing_bytes, DeviceEpoch, EPOCH_FLAG_ENDS_DUAL_WRITE,
-};
+use rusqlite::OptionalExtension;
+use rvault_proto::{device_epoch_hash, DeviceEpoch};
 use serde::{Deserialize, Serialize};
 
 /// The locally-held, accepted epoch (bincode of [`DeviceEpoch`]).
@@ -82,241 +81,9 @@ pub const META_EPOCH_AUDIT: &str = "epoch_audit";
 /// (§5.3 rule 6): the device drops sync identity use; data stays readable.
 pub const META_EPOCH_REMOVED: &str = "epoch_removed_device";
 
-/// The label length cap (bytes of UTF-8). Labels exist so humans can tell
-/// devices apart in fork, transfer and pairing prompts; anything longer is
-/// abuse surface, not a name.
-pub const MAX_LABEL_BYTES: usize = 64;
-
-/// Every flag bit this build understands (spec §5.1). Any other bit set is
-/// a hard rejection — an epoch carrying an unknown marker must not be
-/// silently honored by a build that cannot interpret it.
-pub const KNOWN_EPOCH_FLAGS: u64 = EPOCH_FLAG_ENDS_DUAL_WRITE;
-
-/// Why an epoch was rejected. Each variant names exactly one spec rule, so
-/// tests pin one rule each and a regression names the rule it broke.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EpochReject {
-    /// `sig` is not exactly 64 bytes (workspace serde convention; spec §5.1).
-    MalformedSignature,
-    /// `epoch_id != op_counter` (they are the same counter, §5.1).
-    CounterMismatch,
-    /// An unknown `flags` bit is set (spec §5.1 / E1 flags word).
-    UnknownFlags,
-    /// `devices` is not strictly ascending and duplicate-free (§5.3 rule 5).
-    DevicesNotSortedUnique,
-    /// `admins` is not strictly ascending and duplicate-free (§5.3 rule 5).
-    AdminsNotSortedUnique,
-    /// `admins` is empty — one epoch must never strand the vault with no
-    /// signing authority (§5.3 rule 5).
-    AdminsEmpty,
-    /// `admins` is not a subset of `devices` (§5.3 rule 5).
-    AdminsNotSubset,
-    /// `labels` is not sorted by pubkey with unique keys (§5.3 rule 5).
-    LabelsNotSortedUnique,
-    /// A label is empty or longer than [`MAX_LABEL_BYTES`].
-    LabelLength,
-    /// A label contains control or bidi-override characters — display
-    /// text that could spoof another device on trust screens.
-    LabelCharacters,
-    /// The label set does not cover exactly the device set — one label per
-    /// device, no label for a non-device (§5.3 rule 5).
-    LabelDeviceMismatch,
-    /// The signature does not verify over `epoch_signing_bytes(cap, E)`
-    /// under `signer_pub` (§5.3 rule 1).
-    BadSignature,
-    /// Genesis: `predecessor_hash` is not `0^32` or `epoch_id` is not 1.
-    BadGenesisLink,
-    /// `signer_pub` is not in the *predecessor's* device set (§5.3 rule 1;
-    /// for genesis: not in its own device set — an epoch cannot smuggle in
-    /// a signer the previous set never trusted).
-    SignerNotTrusted,
-    /// `op_counter != predecessor.op_counter + 1` — not the exact
-    /// successor (§5.3 rule 2).
-    NotExactSuccessor,
-    /// `predecessor_hash != device_epoch_hash(predecessor)` (§5.3 rule 3).
-    PredecessorHashMismatch,
-    /// The device/admin/label sets changed but the signer is not in the
-    /// predecessor's *admin* set, and the change is not the single allowed
-    /// self-removal (§5.3 rule 4, one wording).
-    AuthorityViolation,
-}
-
-impl std::fmt::Display for EpochReject {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = match self {
-            EpochReject::MalformedSignature => "signature is not exactly 64 bytes",
-            EpochReject::CounterMismatch => "epoch_id != op_counter",
-            EpochReject::UnknownFlags => "unknown flags bit set",
-            EpochReject::DevicesNotSortedUnique => "devices not sorted and unique",
-            EpochReject::AdminsNotSortedUnique => "admins not sorted and unique",
-            EpochReject::AdminsEmpty => "epoch would leave zero admins",
-            EpochReject::AdminsNotSubset => "admins not a subset of devices",
-            EpochReject::LabelsNotSortedUnique => "labels not sorted by pubkey with unique keys",
-            EpochReject::LabelLength => "label empty or over the length cap",
-            EpochReject::LabelCharacters => "label contains control or bidi characters",
-            EpochReject::LabelDeviceMismatch => "not exactly one label per device",
-            EpochReject::BadSignature => "epoch signature does not verify",
-            EpochReject::BadGenesisLink => "bad genesis link (predecessor_hash or epoch_id)",
-            EpochReject::SignerNotTrusted => "signer not in the trusted device set",
-            EpochReject::NotExactSuccessor => "not the exact successor (op_counter)",
-            EpochReject::PredecessorHashMismatch => "predecessor_hash mismatch",
-            EpochReject::AuthorityViolation => {
-                "set change by a non-admin that is not the signer's own removal"
-            }
-        };
-        f.write_str(s)
-    }
-}
-
-/// Structural rules that hold for every epoch, genesis or successor,
-/// regardless of chain position (§5.3 rule 5 plus the wire-level rules).
-pub fn validate_structure(epoch: &DeviceEpoch) -> std::result::Result<(), EpochReject> {
-    if epoch.sig.len() != 64 {
-        return Err(EpochReject::MalformedSignature);
-    }
-    if epoch.epoch_id != epoch.op_counter {
-        return Err(EpochReject::CounterMismatch);
-    }
-    if epoch.flags & !KNOWN_EPOCH_FLAGS != 0 {
-        return Err(EpochReject::UnknownFlags);
-    }
-    fn sorted_unique(v: &[[u8; 32]]) -> bool {
-        v.windows(2).all(|w| w[0] < w[1])
-    }
-    if !sorted_unique(&epoch.devices) {
-        return Err(EpochReject::DevicesNotSortedUnique);
-    }
-    if !sorted_unique(&epoch.admins) {
-        return Err(EpochReject::AdminsNotSortedUnique);
-    }
-    if epoch.admins.is_empty() {
-        return Err(EpochReject::AdminsEmpty);
-    }
-    if !epoch.admins.iter().all(|a| epoch.devices.contains(a)) {
-        return Err(EpochReject::AdminsNotSubset);
-    }
-    // Labels: sorted by pubkey with unique keys; exactly one label per
-    // device — a label for a non-device is as much a violation as a device
-    // with no label ("one label per device", §5.3 rule 5; the self-removal
-    // wording in rule 4 relies on it).
-    if !epoch.labels.windows(2).all(|w| w[0].0 < w[1].0) {
-        return Err(EpochReject::LabelsNotSortedUnique);
-    }
-    if epoch
-        .labels
-        .iter()
-        .any(|(_, name)| name.is_empty() || name.len() > MAX_LABEL_BYTES)
-    {
-        return Err(EpochReject::LabelLength);
-    }
-    if epoch
-        .labels
-        .iter()
-        .any(|(_, name)| !label_characters_clean(name))
-    {
-        return Err(EpochReject::LabelCharacters);
-    }
-    let label_keys: Vec<[u8; 32]> = epoch.labels.iter().map(|(pk, _)| *pk).collect();
-    if label_keys != epoch.devices {
-        return Err(EpochReject::LabelDeviceMismatch);
-    }
-    Ok(())
-}
-
-/// Label hygiene (settled in the E3 design review): labels are display
-/// text chosen by whoever has authority — a malicious one could carry
-/// control or bidi-override characters to spoof another device's
-/// identity on trust-decision screens. Rejected at the same boundary as
-/// the length cap.
-pub fn label_characters_clean(name: &str) -> bool {
-    !name.chars().any(|c| {
-        c.is_control()
-            || ('\u{202A}'..='\u{202E}').contains(&c) // LRE RLE PDF LRO RLO
-            || ('\u{2066}'..='\u{2069}').contains(&c) // LRI RLI FSI PDI
-    })
-}
-
-/// Verify the epoch's own signature over `epoch_signing_bytes(cap, E)`
-/// under `signer_pub` (§5.3 rule 1, first half).
-fn verify_epoch_sig(cap: &str, epoch: &DeviceEpoch) -> std::result::Result<(), EpochReject> {
-    let vk = VerifyingKey::from_bytes(&epoch.signer_pub).map_err(|_| EpochReject::BadSignature)?;
-    let sig = Signature::try_from(epoch.sig.as_slice()).map_err(|_| EpochReject::BadSignature)?;
-    // verify_strict: small-order / non-canonical signatures are rejected —
-    // an epoch is consensus data, malleability has no place here.
-    vk.verify_strict(&epoch_signing_bytes(cap, epoch), &sig)
-        .map_err(|_| EpochReject::BadSignature)
-}
-
-/// Validate a genesis epoch (no locally-held predecessor): structural
-/// rules, the genesis link (`predecessor_hash == 0^32`, `epoch_id == 1`),
-/// the signer in its own device set, and the signature (§5.3 rules 1 and 5
-/// with no predecessor to chain from).
-pub fn validate_genesis(cap: &str, epoch: &DeviceEpoch) -> std::result::Result<(), EpochReject> {
-    validate_structure(epoch)?;
-    if epoch.predecessor_hash != [0u8; 32] || epoch.epoch_id != 1 {
-        return Err(EpochReject::BadGenesisLink);
-    }
-    if !epoch.devices.contains(&epoch.signer_pub) {
-        return Err(EpochReject::SignerNotTrusted);
-    }
-    verify_epoch_sig(cap, epoch)
-}
-
-/// Validate `epoch` as the exact successor of the held `pred`
-/// (§5.3 rules 1–5):
-///
-/// 1. the signature verifies under `signer_pub`, and `signer_pub` is in the
-///    **predecessor's** device set;
-/// 2. `op_counter == pred.op_counter + 1` (exact successor);
-/// 3. `predecessor_hash == device_epoch_hash(cap, pred)`;
-/// 4. authority: if the device, admin or label sets changed, the signer
-///    must be in the predecessor's **admin** set — with exactly one
-///    exception, stated identically here, in the server (§5.11) and in the
-///    tests: a non-admin signer may remove **only itself**, i.e. the epoch
-///    is honored iff `E.admins == P.admins` and
-///    `E.devices == P.devices \ {signer_pub}` and
-///    `E.labels == P.labels \ {signer_pub's entry}` (the signer's own label
-///    leaves with the device). Any other change by a non-admin — including
-///    a label-only rename — is rejected;
-/// 5. set invariants (checked in [`validate_structure`]).
-pub fn validate_successor(
-    cap: &str,
-    pred: &DeviceEpoch,
-    epoch: &DeviceEpoch,
-) -> std::result::Result<(), EpochReject> {
-    validate_structure(epoch)?;
-    if !pred.devices.contains(&epoch.signer_pub) {
-        return Err(EpochReject::SignerNotTrusted);
-    }
-    verify_epoch_sig(cap, epoch)?;
-    if epoch.op_counter != pred.op_counter.saturating_add(1) {
-        return Err(EpochReject::NotExactSuccessor);
-    }
-    if epoch.predecessor_hash != device_epoch_hash(cap, pred) {
-        return Err(EpochReject::PredecessorHashMismatch);
-    }
-    if epoch.devices != pred.devices || epoch.admins != pred.admins || epoch.labels != pred.labels {
-        let is_self_removal = epoch.admins == pred.admins
-            && epoch.devices
-                == pred
-                    .devices
-                    .iter()
-                    .copied()
-                    .filter(|d| *d != epoch.signer_pub)
-                    .collect::<Vec<_>>()
-            && epoch.labels
-                == pred
-                    .labels
-                    .iter()
-                    .filter(|(pk, _)| *pk != epoch.signer_pub)
-                    .cloned()
-                    .collect::<Vec<_>>();
-        if !is_self_removal && !pred.admins.contains(&epoch.signer_pub) {
-            return Err(EpochReject::AuthorityViolation);
-        }
-    }
-    Ok(())
-}
+pub use rvault_proto::{
+    validate_genesis, validate_structure, validate_successor, EpochReject, KNOWN_EPOCH_FLAGS,
+};
 
 /// A locally-pinned epoch whose upload is not yet confirmed (E3, §5.7).
 /// Survives crashes and reopens; the flows re-attempt it while it
@@ -343,6 +110,134 @@ pub fn load_pending_upload(store: &Store) -> Result<Option<PendingUpload>> {
             .map_err(|_| Error::Storage("epoch: malformed pending upload".into())),
         None => Ok(None),
     }
+}
+
+/// Meta key: the append-only history of every epoch this client has
+/// accepted (pull, pin, or rebase — all through
+/// [`Vault::accept_epoch_with_previous`]). The E4 flush backfills the
+/// server from it when a predecessor never landed (pin → crash → a new
+/// pending replaced the unflushed one), mirroring the server's unbounded
+/// epochs table.
+pub(crate) const META_EPOCH_HISTORY: &str = "epoch_history";
+
+/// Every accepted epoch, ascending by id.
+pub(crate) fn load_history(store: &Store) -> Result<Vec<DeviceEpoch>> {
+    match store.get_meta(META_EPOCH_HISTORY)? {
+        Some(raw) => bincode::deserialize(&raw)
+            .map_err(|_| Error::Storage("epoch: malformed history".into())),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Connection-level meta write, for use inside [`Store::atomic`].
+fn put_meta_conn(conn: &rusqlite::Connection, key: &str, value: &[u8]) -> Result<()> {
+    conn.execute(
+        "INSERT INTO meta(key,value) VALUES(?1,?2)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        rusqlite::params![key, value],
+    )?;
+    Ok(())
+}
+
+/// Connection-level meta delete, for use inside [`Store::atomic`].
+fn delete_meta_conn(conn: &rusqlite::Connection, key: &str) -> Result<()> {
+    conn.execute("DELETE FROM meta WHERE key=?1", rusqlite::params![key])?;
+    Ok(())
+}
+
+/// Connection-level history read, for use inside [`Store::atomic`].
+fn load_history_conn(conn: &rusqlite::Connection) -> Result<Vec<DeviceEpoch>> {
+    let raw: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key=?1",
+            rusqlite::params![META_EPOCH_HISTORY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match raw {
+        Some(raw) => bincode::deserialize(&raw)
+            .map_err(|_| Error::Storage("epoch: malformed history".into())),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// The conn-level body of [`history_append`], for use inside
+/// [`Store::atomic`] together with the epoch cursor write.
+fn history_append_conn(conn: &rusqlite::Connection, epoch: &DeviceEpoch) -> Result<()> {
+    let mut hist = load_history_conn(conn)?;
+    let blob = bincode::serialize(epoch).map_err(|e| Error::Storage(e.to_string()))?;
+    if hist
+        .iter()
+        .any(|e| bincode::serialize(e).unwrap_or_default() == blob)
+    {
+        return Ok(());
+    }
+    hist.push(epoch.clone());
+    hist.sort_by_key(|e| e.epoch_id);
+    put_meta_conn(
+        conn,
+        META_EPOCH_HISTORY,
+        &bincode::serialize(&hist).map_err(|e| Error::Storage(e.to_string()))?,
+    )
+}
+
+/// Append an accepted epoch to the history. Append-only, never
+/// rewritten (Thomas's E4 rule 5): re-accepting the identical row is a
+/// no-op, but a DIFFERENT epoch at an id already present (a resolved
+/// fork) is appended as a second row — it was accepted when it was
+/// pinned, and history records what happened.
+pub(crate) fn history_append(store: &Store, epoch: &DeviceEpoch) -> Result<()> {
+    let mut hist = load_history(store)?;
+    let blob = bincode::serialize(epoch).map_err(|e| Error::Storage(e.to_string()))?;
+    if hist
+        .iter()
+        .any(|e| bincode::serialize(e).unwrap_or_default() == blob)
+    {
+        return Ok(());
+    }
+    hist.push(epoch.clone());
+    hist.sort_by_key(|e| e.epoch_id);
+    store.put_meta(
+        META_EPOCH_HISTORY,
+        &bincode::serialize(&hist).map_err(|e| Error::Storage(e.to_string()))?,
+    )
+}
+
+/// The canonical chain view of the history for backfill: one row per id
+/// (the LAST accepted at each id — fork resolution's choice), ascending.
+pub(crate) fn history_chain(store: &Store) -> Result<Vec<DeviceEpoch>> {
+    let mut out: Vec<DeviceEpoch> = Vec::new();
+    for e in load_history(store)? {
+        match out.last_mut() {
+            Some(last) if last.epoch_id == e.epoch_id => *last = e,
+            _ => out.push(e),
+        }
+    }
+    Ok(out)
+}
+
+/// Verify every history row's signature and its chain link to the row
+/// before it (Thomas's E4 rule 2): history is local state that could be
+/// altered, so the flush re-checks before sending anything it holds.
+/// Returns the verified chain or reports tampering.
+pub(crate) fn verify_history(cap: &str, chain: &[DeviceEpoch]) -> Result<()> {
+    for (i, e) in chain.iter().enumerate() {
+        let vk = VerifyingKey::from_bytes(&e.signer_pub)
+            .map_err(|_| Error::Crypto("epoch history: bad signer key".into()))?;
+        let sig = Signature::try_from(e.sig.as_slice())
+            .map_err(|_| Error::Crypto("epoch history: bad signature".into()))?;
+        vk.verify_strict(&rvault_proto::epoch_signing_bytes(cap, e), &sig)
+            .map_err(|_| Error::Crypto("epoch history: signature does not verify".into()))?;
+        if i > 0 {
+            let prev = &chain[i - 1];
+            if e.predecessor_hash != rvault_proto::device_epoch_hash(cap, prev) {
+                return Err(Error::Crypto(
+                    "epoch history: chain link broken (tampered?)".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A parked fork (§5.4): the held branch and the challenger that competed
@@ -599,7 +494,13 @@ impl Vault {
             {
                 return Ok(EpochApply::Rejected(why));
             }
-            return self.accept_epoch(epoch, hash, true);
+            // Thomas's review: on the genesis branch, "was a member"
+            // is membership in the PRE-GENESIS device chain (`trusted`) —
+            // an excluded pre-genesis device is marked removed, a freshly
+            // paired post-genesis device (not in the chain; it arrived via
+            // an epoch add) is not.
+            let own = self.device_identity()?.verifying_key.to_bytes();
+            return self.accept_epoch(epoch, hash, true, trusted.contains(&own));
         };
 
         let held_hash = device_epoch_hash(cap, &pred);
@@ -628,11 +529,13 @@ impl Vault {
                         // parent both epochs extended — NOT our dropped
                         // unconfirmed epoch.
                         let common_parent = load_previous(self.store(), cap)?;
+                        let own = self.device_identity()?.verifying_key.to_bytes();
                         let applied = self.accept_epoch_with_previous(
                             epoch,
                             hash,
                             false,
                             common_parent.as_ref(),
+                            pred.devices.contains(&own),
                         )?;
                         append_audit(
                             self.store(),
@@ -666,7 +569,10 @@ impl Vault {
             return Ok(EpochApply::IgnoredStale);
         }
         match validate_successor(cap, &pred, epoch) {
-            Ok(()) => self.accept_epoch(epoch, hash, false),
+            Ok(()) => {
+                let own = self.device_identity()?.verifying_key.to_bytes();
+                self.accept_epoch(epoch, hash, false, pred.devices.contains(&own))
+            }
             Err(why) => Ok(EpochApply::Rejected(why.to_string())),
         }
     }
@@ -713,8 +619,9 @@ impl Vault {
         epoch: &DeviceEpoch,
         hash: [u8; 32],
         genesis: bool,
+        pre_member: bool,
     ) -> Result<EpochApply> {
-        self.accept_epoch_with_previous(epoch, hash, genesis, None)
+        self.accept_epoch_with_previous(epoch, hash, genesis, None, pre_member)
     }
 
     /// `previous_override`: the epoch to store as the chain window's
@@ -722,12 +629,21 @@ impl Vault {
     /// unconfirmed-upload override (§5.7): the adopted epoch's
     /// predecessor is the COMMON parent (what the dropped unconfirmed
     /// epoch itself extended), not the dropped epoch.
+    /// `pre_member`: whether this device was a member of the PRE-state
+    /// set — for a pulled genesis, membership in the pre-genesis device
+    /// chain (`trusted`); for successors, membership in the held epoch.
+    /// §5.3 rule 6 (removal) fires only when a MEMBER is dropped: a
+    /// freshly paired post-genesis device accepting history is not
+    /// "removed" by a genesis that predates its admission, but a
+    /// pre-genesis device the genesis set excludes IS (Thomas's
+    /// review).
     fn accept_epoch_with_previous(
         &self,
         epoch: &DeviceEpoch,
         hash: [u8; 32],
         genesis: bool,
         previous_override: Option<&DeviceEpoch>,
+        pre_member: bool,
     ) -> Result<EpochApply> {
         // Never seal values we have not verified (spec §4): re-verify the
         // live control state before moving governed fields.
@@ -740,26 +656,37 @@ impl Vault {
             .get_meta(crate::sync::META_SYNC_CAPABILITY)?
             .map(|v| String::from_utf8_lossy(&v).into_owned())
             .unwrap_or_default();
+        // Compute the predecessor-window write outside the transaction
+        // (reads are pre-state, which is what the shift wants).
+        let own_pub = self.device_identity()?.verifying_key.to_bytes();
+        let mut prev_delete = false;
+        let mut prev_blob: Option<Vec<u8>> = None;
+        let was_member = pre_member;
         if genesis {
-            self.store().delete_meta(META_EPOCH_PREVIOUS)?;
+            prev_delete = true;
         } else if let Some(prev) = previous_override {
-            self.store().put_meta(
-                META_EPOCH_PREVIOUS,
-                &bincode::serialize(prev).map_err(|e| Error::Storage(e.to_string()))?,
-            )?;
+            prev_blob = Some(bincode::serialize(prev).map_err(|e| Error::Storage(e.to_string()))?);
         } else if let Some(outgoing) = load_current(self.store(), &cap)? {
-            self.store().put_meta(
-                META_EPOCH_PREVIOUS,
-                &bincode::serialize(&outgoing).map_err(|e| Error::Storage(e.to_string()))?,
-            )?;
+            prev_blob =
+                Some(bincode::serialize(&outgoing).map_err(|e| Error::Storage(e.to_string()))?);
         }
-        self.store().put_meta(
-            META_EPOCH_CURRENT,
-            &bincode::serialize(epoch).map_err(|e| Error::Storage(e.to_string()))?,
-        )?;
-        self.store()
-            .put_meta(META_LATEST_EPOCH_ID, &epoch.epoch_id.to_le_bytes())?;
-        self.store().put_meta(META_LATEST_EPOCH_HASH, &hash)?;
+        let cur_blob = bincode::serialize(epoch).map_err(|e| Error::Storage(e.to_string()))?;
+        // ONE transaction (Thomas's E4 follow-up): the cursor, the
+        // predecessor window, the history row and the latest-id/hash
+        // markers commit together — a crash mid-acceptance must never
+        // leave a current epoch with no history row (or vice versa).
+        self.store().atomic(|conn| {
+            if prev_delete {
+                delete_meta_conn(conn, META_EPOCH_PREVIOUS)?;
+            } else if let Some(blob) = &prev_blob {
+                put_meta_conn(conn, META_EPOCH_PREVIOUS, blob)?;
+            }
+            put_meta_conn(conn, META_EPOCH_CURRENT, &cur_blob)?;
+            history_append_conn(conn, epoch)?;
+            put_meta_conn(conn, META_LATEST_EPOCH_ID, &epoch.epoch_id.to_le_bytes())?;
+            put_meta_conn(conn, META_LATEST_EPOCH_HASH, &hash)?;
+            Ok(())
+        })?;
         // The blob rewrite is the commit marker: the pointer is MAC'd from
         // here on, and rewinding it on disk reads as Tampered.
         self.rewrite_control_blob()?;
@@ -780,10 +707,13 @@ impl Vault {
                 },
             },
         )?;
-        // §5.3 rule 6: our own key dropped out of the set — this device was
-        // removed. Drop sync identity use; data stays readable.
-        let own = self.device_identity()?.verifying_key.to_bytes();
-        if !epoch.devices.contains(&own) {
+        // §5.3 rule 6: a MEMBER whose own key dropped out of the new set —
+        // this device was removed. Drop sync identity use; data stays
+        // readable. A device that was never a member (mid-history accept on
+        // a freshly paired device) is NOT "removed" — it simply hasn't been
+        // admitted yet by the ops it is still catching up on.
+        let own = own_pub;
+        if was_member && !epoch.devices.contains(&own) {
             self.store()
                 .put_meta(META_EPOCH_REMOVED, &epoch.epoch_id.to_le_bytes())?;
             append_audit(
@@ -861,6 +791,69 @@ impl Vault {
                 .map_err(|e| e.to_string())
                 .and_then(|_| self.check_genesis_trust(challenger, trusted)),
         }
+    }
+
+    /// Park a fork discovered out-of-band (E4's backfill: the server's
+    /// head is a chain we never accepted, sitting behind our held height
+    /// where [`Vault::apply_pulled_epoch`] would call it merely stale).
+    /// The challenger is validated by [`Vault::park_fork`] exactly as a
+    /// same-height challenger would be — no new trust is granted.
+    pub(crate) fn park_server_fork(
+        &self,
+        cap: &str,
+        challenger: &DeviceEpoch,
+        trusted: &std::collections::HashSet<[u8; 32]>,
+    ) -> Result<EpochApply> {
+        if load_fork(self.store())?.is_some() {
+            return Ok(EpochApply::ForkUnresolved);
+        }
+        let Some(held) = load_current(self.store(), cap)? else {
+            // Nothing held: a server chain from nowhere is not ours to
+            // park or adopt — the caller treats this as RetryLater.
+            return Ok(EpochApply::IgnoredStale);
+        };
+        let held_hash = device_epoch_hash(cap, &held);
+        // The challenger sits BEHIND our held height, so the
+        // chain-window validation `park_fork` uses (successor of our
+        // previous epoch) cannot apply. Validate by its own shape
+        // instead: a genesis challenger anchors in the walk; anything
+        // else must chain onto the epoch directly before it in our
+        // history, if we hold one, else it is unverifiable here.
+        let validation = if challenger.epoch_id == 1 {
+            validate_genesis(cap, challenger)
+                .map_err(|e| e.to_string())
+                .and_then(|_| self.check_genesis_trust(challenger, trusted))
+        } else {
+            match crate::epoch::history_chain(self.store())?
+                .into_iter()
+                .find(|e| e.epoch_id + 1 == challenger.epoch_id)
+            {
+                Some(prev) => validate_successor(cap, &prev, challenger).map_err(|e| e.to_string()),
+                None => Err("no local chain link to validate against".to_string()),
+            }
+        };
+        if let Err(why) = validation {
+            return Ok(EpochApply::Rejected(why));
+        }
+        let fork = ParkedFork {
+            held: held.clone(),
+            challenger: challenger.clone(),
+            parked_at_unix: now_unix(),
+            trusted_snapshot: trusted.iter().copied().collect(),
+        };
+        save_fork(self.store(), &fork)?;
+        append_audit(
+            self.store(),
+            AuditEntry {
+                at_unix: now_unix(),
+                kind: AuditKind::ForkParked {
+                    held_hash,
+                    challenger_hash: device_epoch_hash(cap, challenger),
+                    challenger_signer: challenger.signer_pub,
+                },
+            },
+        )?;
+        Ok(EpochApply::Parked)
     }
 
     /// The user's fork resolution (§5.4 — the only way a fork ever
@@ -944,7 +937,7 @@ mod tests {
     use super::*;
     use crate::vault::Vault;
     use ratchet_crypto::{Signer, SigningKey};
-    use rvault_proto::EPOCH_FLAG_ENDS_DUAL_WRITE;
+    use rvault_proto::{epoch_signing_bytes, EPOCH_FLAG_ENDS_DUAL_WRITE};
 
     const CAP: &str = "sync:test-bucket";
 
@@ -956,8 +949,19 @@ mod tests {
         k.verifying_key().to_bytes()
     }
 
-    fn label(pk: [u8; 32], name: &str) -> ([u8; 32], String) {
-        (pk, name.to_string())
+    /// A deterministic sealed label for structural tests (opaque bytes
+    /// to the wire; unique per name, stable across calls so rule-4 byte
+    /// comparisons work).
+    fn label(pk: [u8; 32], name: &str) -> ([u8; 32], rvault_proto::SealedLabel) {
+        use sha2::{Digest, Sha256};
+        let h = Sha256::digest(name.as_bytes());
+        let mut key_tag = [0u8; 4];
+        let mut nonce = [0u8; 12];
+        let mut ct = [0u8; 80];
+        key_tag.copy_from_slice(&h[..4]);
+        nonce.copy_from_slice(&h[4..16]);
+        ct.copy_from_slice(&h[16..32].repeat(5)[..80]);
+        (pk, rvault_proto::SealedLabel { key_tag, nonce, ct })
     }
 
     /// A structurally valid, signed genesis epoch over devices [a, b] with
@@ -984,7 +988,12 @@ mod tests {
         v
     }
 
-    fn sorted2_labels(x: [u8; 32], y: [u8; 32], nx: &str, ny: &str) -> Vec<([u8; 32], String)> {
+    fn sorted2_labels(
+        x: [u8; 32],
+        y: [u8; 32],
+        nx: &str,
+        ny: &str,
+    ) -> Vec<([u8; 32], rvault_proto::SealedLabel)> {
         let mut v = vec![label(x, nx), label(y, ny)];
         v.sort_by_key(|(pk, _)| *pk);
         v
@@ -1078,22 +1087,6 @@ mod tests {
             (
                 |e| {
                     let mut e = e.clone();
-                    e.labels[0].1 = String::new();
-                    e
-                },
-                EpochReject::LabelLength,
-            ),
-            (
-                |e| {
-                    let mut e = e.clone();
-                    e.labels[0].1 = "x".repeat(super::MAX_LABEL_BYTES + 1);
-                    e
-                },
-                EpochReject::LabelLength,
-            ),
-            (
-                |e| {
-                    let mut e = e.clone();
                     e.labels.pop();
                     e
                 },
@@ -1102,7 +1095,25 @@ mod tests {
             (
                 |e| {
                     let mut e = e.clone();
-                    e.labels.push(([0xAB; 32], "ghost".into()));
+                    e.epoch_id = u64::MAX;
+                    e.op_counter = u64::MAX;
+                    e
+                },
+                EpochReject::CounterOutOfRange,
+            ),
+            (
+                |e| {
+                    let mut e = e.clone();
+                    e.epoch_id = (i64::MAX as u64) + 1;
+                    e.op_counter = (i64::MAX as u64) + 1;
+                    e
+                },
+                EpochReject::CounterOutOfRange,
+            ),
+            (
+                |e| {
+                    let mut e = e.clone();
+                    e.labels.push(label([0xAB; 32], "ghost"));
                     e.labels.sort_by_key(|(pk, _)| *pk);
                     e
                 },
@@ -1129,6 +1140,35 @@ mod tests {
         let mut flagged = good.clone();
         flagged.flags = EPOCH_FLAG_ENDS_DUAL_WRITE;
         assert_eq!(validate_structure(&flagged), Ok(()));
+    }
+
+    #[test]
+    fn counters_above_i64_max_are_rejected_on_every_validation_path() {
+        // The server stores counters as SQLite i64 and gap-fill computes
+        // epoch_id + 1: a wrapping cast would corrupt the head pointer.
+        // validate_structure carries the guard, and genesis, successor
+        // and unlinked all run through it.
+        let a = key(1);
+        let b = key(2);
+        let mut g = genesis(&a, &b);
+        g.epoch_id = u64::MAX;
+        g.op_counter = u64::MAX;
+        assert_eq!(
+            validate_genesis(CAP, &g),
+            Err(EpochReject::CounterOutOfRange)
+        );
+        assert_eq!(
+            rvault_proto::validate_unlinked(CAP, &g),
+            Err(EpochReject::CounterOutOfRange)
+        );
+        let g = genesis(&a, &b);
+        let mut s2 = freshness(&g, &a);
+        s2.epoch_id = (i64::MAX as u64) + 1;
+        s2.op_counter = (i64::MAX as u64) + 1;
+        assert_eq!(
+            validate_successor(CAP, &g, &s2),
+            Err(EpochReject::CounterOutOfRange)
+        );
     }
 
     // ---------- genesis validation ----------
@@ -1268,7 +1308,7 @@ mod tests {
         rename
             .labels
             .iter_mut()
-            .for_each(|(_, n)| *n = "attacker chose this".into());
+            .for_each(|(pk, n)| *n = label(*pk, "attacker chose this").1);
         rename.sig = b.sign(&epoch_signing_bytes(CAP, &rename)).to_vec();
         assert_eq!(
             validate_successor(CAP, &g, &rename),
@@ -1280,7 +1320,7 @@ mod tests {
         admin_rename
             .labels
             .iter_mut()
-            .for_each(|(_, n)| *n = "renamed by admin".into());
+            .for_each(|(pk, n)| *n = label(*pk, "renamed by admin").1);
         admin_rename.sig = a.sign(&epoch_signing_bytes(CAP, &admin_rename)).to_vec();
         assert_eq!(validate_successor(CAP, &g, &admin_rename), Ok(()));
 
@@ -1411,6 +1451,62 @@ mod tests {
             Err(Error::ControlTampered)
         ));
     }
+    /// §5.3 rule 6 on the genesis branch (Thomas's review pin): a
+    /// pre-genesis device the genesis set EXCLUDES is marked removed
+    /// locally (it was a member of the pre-genesis device chain), while a
+    /// freshly paired post-genesis device accepting the same history is
+    /// NOT (it was never a chain member — it arrived via an epoch add).
+    #[test]
+    fn genesis_removes_excluded_members_but_not_newcomers() {
+        // The migrating admin A builds a genesis that excludes C.
+        let a = ratchet_crypto::IdentityKey::generate();
+        let a_pub = a.verifying_key.to_bytes();
+        let genesis = {
+            let mut e = DeviceEpoch {
+                epoch_id: 1,
+                predecessor_hash: [0u8; 32],
+                devices: vec![a_pub],
+                admins: vec![a_pub],
+                labels: vec![label(a_pub, "admin phone")],
+                flags: 0,
+                op_counter: 1,
+                signer_pub: a_pub,
+                sig: vec![],
+            };
+            e.sig = a.sign(&epoch_signing_bytes(CAP, &e)).to_vec();
+            e
+        };
+
+        // Case 1: C was in the pre-genesis device chain (trusted contains
+        // C's own pub) and the genesis drops it → marked removed locally.
+        let dir1 = tempfile::tempdir().unwrap();
+        let c1 = test_vault(&dir1);
+        let c1_pub = c1.device_identity().unwrap().verifying_key.to_bytes();
+        let trusted = std::collections::HashSet::from([a_pub, c1_pub]);
+        assert_eq!(
+            c1.apply_pulled_epoch(CAP, &genesis, &trusted).unwrap(),
+            EpochApply::AcceptedRemovingUs
+        );
+        assert!(
+            removed_by_epoch(c1.store()).unwrap(),
+            "an excluded pre-genesis device must be marked removed"
+        );
+
+        // Case 2: C2 was never in the chain (a freshly paired post-genesis
+        // device — it arrived via an epoch ADD, which follows in the pull
+        // batch): the same genesis must NOT mark it removed.
+        let dir2 = tempfile::tempdir().unwrap();
+        let c2 = test_vault(&dir2);
+        let trusted = std::collections::HashSet::from([a_pub]);
+        assert_eq!(
+            c2.apply_pulled_epoch(CAP, &genesis, &trusted).unwrap(),
+            EpochApply::AcceptedGenesis
+        );
+        assert!(
+            !removed_by_epoch(c2.store()).unwrap(),
+            "a freshly paired device must not be marked removed at genesis"
+        );
+    }
 
     #[test]
     fn successor_acceptance_and_audit() {
@@ -1505,7 +1601,7 @@ mod tests {
         // (compromised-signer case): structurally valid, valid signature,
         // different content (different label).
         let mut challenger = own_genesis(&v);
-        challenger.labels[0].1 = "renamed by attacker".into();
+        challenger.labels[0].1 = label(challenger.labels[0].0, "renamed by attacker").1;
         challenger.sig = id.sign(&epoch_signing_bytes(CAP, &challenger)).to_vec();
         assert_eq!(
             v.apply_pulled_epoch(CAP, &challenger, &trusted_of(&v))
@@ -1529,7 +1625,7 @@ mod tests {
 
         // A garbage challenger is rejected, not parked (no fake fork screens).
         let mut garbage = own_genesis(&v);
-        garbage.labels[0].1 = "unsigned rename".into();
+        garbage.labels[0].1 = label(garbage.labels[0].0, "unsigned rename").1;
         garbage.sig = vec![0xEE; 64];
         // (No fork parked at this point? Resolve first to test cleanly.)
         v.resolve_epoch_fork(ForkChoice::KeepHeld).unwrap();
@@ -1589,7 +1685,7 @@ mod tests {
 
         // Older than held: ignored, never promoted.
         let mut older = own_genesis(&v);
-        older.labels[0].1 = "older branch".into();
+        older.labels[0].1 = label(older.labels[0].0, "older branch").1;
         older.sig = id.sign(&epoch_signing_bytes(CAP, &older)).to_vec();
         assert_eq!(
             v.apply_pulled_epoch(CAP, &older, &trusted_of(&v)).unwrap(),
@@ -1634,17 +1730,17 @@ mod tests {
         devices.push(own);
         devices.sort();
         let mut admins = sorted2(pubof(&a), pubof(&b));
-        let mut labels: Vec<([u8; 32], String)> = devices
+        let mut labels: Vec<([u8; 32], rvault_proto::SealedLabel)> = devices
             .iter()
             .map(|pk| {
-                (
+                label(
                     *pk,
                     if *pk == pubof(&a) {
-                        "a".into()
+                        "a"
                     } else if *pk == pubof(&b) {
-                        "b".into()
+                        "b"
                     } else {
-                        "me".into()
+                        "me"
                     },
                 )
             })
@@ -1709,17 +1805,17 @@ mod tests {
         let mut devices = sorted2(pubof(&a), pubof(&b));
         devices.push(own);
         devices.sort();
-        let mut labels: Vec<([u8; 32], String)> = devices
+        let mut labels: Vec<([u8; 32], rvault_proto::SealedLabel)> = devices
             .iter()
             .map(|pk| {
-                (
+                label(
                     *pk,
                     if *pk == pubof(&a) {
-                        "a".into()
+                        "a"
                     } else if *pk == pubof(&b) {
-                        "b".into()
+                        "b"
                     } else {
-                        "me".into()
+                        "me"
                     },
                 )
             })
@@ -1768,7 +1864,7 @@ mod tests {
         challenger
             .labels
             .iter_mut()
-            .for_each(|(_, n)| *n = "b's rename".into());
+            .for_each(|(pk, n)| *n = label(*pk, "b's rename").1);
         challenger.sig = b.sign(&epoch_signing_bytes(CAP, &challenger)).to_vec();
         assert_eq!(
             v.apply_pulled_epoch(CAP, &challenger, &trusted).unwrap(),
@@ -1801,7 +1897,7 @@ mod tests {
         second
             .labels
             .iter_mut()
-            .for_each(|(_, n)| *n = "a strikes back".into());
+            .for_each(|(pk, n)| *n = label(*pk, "a strikes back").1);
         second.sig = a.sign(&epoch_signing_bytes(CAP, &second)).to_vec();
         assert!(matches!(
             v.apply_pulled_epoch(CAP, &second, &trusted).unwrap(),
@@ -1913,5 +2009,63 @@ mod tests {
             "a stranger-signed challenger must never reach the fork screen"
         );
         assert!(v.epoch_state().unwrap().fork.is_none());
+    }
+
+    #[test]
+    fn accept_epoch_writes_commit_together_and_roll_back_together() {
+        // Thomas's arm (atomic epoch acceptance): the cursor, the
+        // predecessor window, the history row and the latest-id/hash
+        // markers must commit in ONE transaction — separate writes would
+        // leave a current epoch with no history row (or vice versa) on a
+        // crash. Injected failure: SQLite triggers abort the history
+        // write mid-acceptance; NOTHING from that acceptance may persist.
+        let dir = tempfile::tempdir().unwrap();
+        let v = Vault::create(&dir.path().join("v.rvault"), b"masterpw").unwrap();
+        let a = key(1);
+        let b = key(2);
+        let g = genesis(&a, &b);
+        let hash = device_epoch_hash(CAP, &g);
+        v.store()
+            .atomic(|conn| {
+                conn.execute(
+                    "CREATE TRIGGER inject_history_fail BEFORE INSERT ON meta \
+                     WHEN NEW.key = 'epoch_history' \
+                     BEGIN SELECT RAISE(ABORT, 'injected'); END",
+                    [],
+                )?;
+                conn.execute(
+                    "CREATE TRIGGER inject_history_fail_update BEFORE UPDATE ON meta \
+                     WHEN NEW.key = 'epoch_history' \
+                     BEGIN SELECT RAISE(ABORT, 'injected'); END",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        v.accept_epoch(&g, hash, true, false)
+            .expect_err("the injected history failure must fail the acceptance");
+        assert!(
+            v.store().get_meta(META_EPOCH_CURRENT).unwrap().is_none(),
+            "no current epoch may survive without its history row"
+        );
+        assert!(
+            v.store().get_meta(META_EPOCH_PREVIOUS).unwrap().is_none(),
+            "the predecessor window rolled back too"
+        );
+        assert!(
+            v.store().get_meta(META_EPOCH_HISTORY).unwrap().is_none(),
+            "the history row is gone with the failed write"
+        );
+        assert!(
+            v.store().get_meta(META_LATEST_EPOCH_ID).unwrap().is_none(),
+            "the id marker rolled back too"
+        );
+        assert!(
+            v.store()
+                .get_meta(META_LATEST_EPOCH_HASH)
+                .unwrap()
+                .is_none(),
+            "the hash marker rolled back too"
+        );
     }
 }

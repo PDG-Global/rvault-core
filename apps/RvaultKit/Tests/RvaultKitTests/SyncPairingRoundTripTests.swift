@@ -30,7 +30,7 @@ final class TestServer {
         // — five path components below the repo root.
         var repoRoot = URL(fileURLWithPath: #filePath)
         for _ in 0..<5 { repoRoot = repoRoot.deletingLastPathComponent() }
-        return repoRoot.appendingPathComponent("target/debug/rvault-server").path
+        return repoRoot.appendingPathComponent("rvault/target/debug/rvault-server").path
     }
 
     /// Asks the OS for a currently-free loopback TCP port by binding to
@@ -101,7 +101,7 @@ final class TestServer {
         guard FileManager.default.isExecutableFile(atPath: binPath) else {
             throw RvaultError.decoding(
                 "rvault-server binary not found at \(binPath) — run `cargo build -p rvault-server` " +
-                "at the repository root first, or set RVAULT_SERVER_BIN")
+                "in the rvault/ crate workspace first, or set RVAULT_SERVER_BIN")
         }
         process.executableURL = URL(fileURLWithPath: binPath)
         process.arguments = ["--bind", "127.0.0.1:\(port)", "--db-path", dbPath]
@@ -158,7 +158,7 @@ final class SyncPairingRoundTripTests: XCTestCase {
     }
 
     /// Steps 2–10 of the Task 3 brief: A syncs first, invites B, the two
-    /// sides agree on a SAS, A approves, B finishes (creating its vault),
+    /// sides agree on the words, B confirms Match, A approves, B finishes (creating its vault),
     /// bidirectional sync round-trips a record, `deviceList` agrees on both
     /// sides, and revoking B on A drops it from A's verified set.
     func testPairingAndBidirectionalSyncRoundTrip() async throws {
@@ -171,20 +171,12 @@ final class SyncPairingRoundTripTests: XCTestCase {
         XCTAssertEqual(firstSync.pushed, 1)
 
         let invite = try await a.pairInvite()
-        let join = try PairJoin.join(code1: invite.code1)
+        // The security-critical assertion (inside the helper): A's and B's
+        // independently computed words agree for a genuine, untampered pairing.
+        let join = try await pairUntilDeposited(invite)
 
-        // The security-critical assertion: A's and B's independently
-        // computed SAS must agree for a genuine, untampered pairing.
-        let sasFromA = try await invite.sas(code2: join.code2)
-        XCTAssertEqual(sasFromA, join.sas, "A and B must display the identical SAS")
-        // Re-derivation (as a separate `pair finish` invocation would need
-        // to do) must be stable too.
-        let recomputed = try await join.recomputeSAS()
-        XCTAssertEqual(recomputed, join.sas)
-
-        try await invite.approve(code2: join.code2)
-
-        let (b, _) = try await join.finish(path: tempVaultPath(), masterPassword: pw)
+        let finished = try await join.finish(path: tempVaultPath(), masterPassword: pw)
+        let (b, _) = try XCTUnwrap(finished, "A has deposited, so finish completes")
 
         let bootstrapSync = try await b.sync(serverURL: server.url)
         XCTAssertGreaterThanOrEqual(bootstrapSync.pulled, 0)
@@ -222,8 +214,8 @@ final class SyncPairingRoundTripTests: XCTestCase {
         _ = try await a.sync(serverURL: server.url)
         let invite = try await a.pairInvite()
         do {
-            let join = try PairJoin.join(code1: invite.code1)
-            XCTAssertEqual(join.sas.count, 6)
+            let join = try await pairUntilDeposited(invite)
+            XCTAssertEqual(join.words.words.count, 4)
             // `join` drops here at end of scope without ever calling
             // `finish` — deinit must free the join-state exactly once.
         }
@@ -241,8 +233,7 @@ final class SyncPairingRoundTripTests: XCTestCase {
         let a = try await Vault.create(path: tempVaultPath(), masterPassword: pw)
         _ = try await a.sync(serverURL: server.url)
         let invite = try await a.pairInvite()
-        let join = try PairJoin.join(code1: invite.code1)
-        try await invite.approve(code2: join.code2)
+        let join = try await pairUntilDeposited(invite)
 
         // A path under a directory that does not exist and cannot be
         // created (no parent) makes vault creation fail with a core error

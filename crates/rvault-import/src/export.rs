@@ -370,6 +370,8 @@ mod tests {
                 url: Some("https://github.com".into()),
                 notes: Some("my original note".into()),
                 totp: None,
+                conflict_of: None,
+                conflicted_at: None,
             },
             Login {
                 title: "Router".into(),
@@ -378,6 +380,8 @@ mod tests {
                 url: None,
                 notes: Some("[folder] Work/Infra\n[custom] tier: gold".into()),
                 totp: None,
+                conflict_of: None,
+                conflicted_at: None,
             },
             Login {
                 title: "Bank".into(),
@@ -388,6 +392,8 @@ mod tests {
                 totp: Some(
                     "otpauth://totp/Bank:bankuser?secret=JBSWY3DPEHPK3PXP&issuer=Bank".into(),
                 ),
+                conflict_of: None,
+                conflicted_at: None,
             },
         ]
     }
@@ -436,6 +442,8 @@ mod tests {
             url: None,
             notes: Some("just a note\nwith two lines".into()),
             totp: None,
+            conflict_of: None,
+            conflicted_at: None,
         }];
         let buf = build_kdbx(&logins, "escrow-passphrase").unwrap();
         std::fs::write(&kdbx, &buf).unwrap();
@@ -480,6 +488,8 @@ mod tests {
                 url: None,
                 notes: Some("[folder] Work/Infra".into()),
                 totp: None,
+                conflict_of: None,
+                conflicted_at: None,
             },
             Login {
                 title: "B".into(),
@@ -488,6 +498,8 @@ mod tests {
                 url: None,
                 notes: Some("[folder] Work/Other".into()),
                 totp: None,
+                conflict_of: None,
+                conflicted_at: None,
             },
         ];
         let buf = build_kdbx(&logins, "escrow-passphrase").unwrap();
@@ -539,6 +551,8 @@ mod tests {
             url: None,
             notes: None,
             totp: None,
+            conflict_of: None,
+            conflicted_at: None,
         })
         .unwrap();
         v

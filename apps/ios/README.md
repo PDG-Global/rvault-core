@@ -1,11 +1,11 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-# rvault iOS App
+# rvault iOS App (Sub-project I)
 
 A native, universal (iPhone + iPad) SwiftUI password manager built on the
-same `RvaultKit` package as the macOS app, with Face
+same `RvaultKit` package as the macOS app (sub-project H), with Face
 ID/Touch ID unlock, scenePhase-driven auto-lock, and pair-in onboarding via
 QR-scanned invite codes, and an `ASCredentialProviderViewController` AutoFill
-extension sharing the same vault via the App Group container and
+extension (Task 7) sharing the same vault via the App Group container and
 Keychain item.
 
 This README covers the app
@@ -53,16 +53,14 @@ fill) — the full feature set of sub-project I.
     (parsed from its `otpauth://` URI), not a hardcoded 30 seconds.
   - `Items/AddLoginView.swift` — add-login form with password generation
     (`Vault.generatePassword(length:)`).
-  - `Pairing/QRCodeImage.swift` — renders a string as a QR code via
-    CoreImage's `CIFilter.qrCodeGenerator()` → `CIContext` → `UIImage`; no
-    external dependency.
-  - `Pairing/PairingModel.swift` / `Pairing/InviteView.swift` —
-    device-A pairing: `vault.pairInvite()`, show `code1` as a QR
-    (`QRCodeImage`) + selectable text, take device B's `code2` (scanned or
-    pasted), `invite.sas(code2:)` shown verbatim for out-of-band compare,
-    then a distinct "SAS Matches — Approve" button calling
-    `invite.approve(code2:)`. Surfaces `RVAULT_ERR_SYNC` with a pointer to
-    Settings' "Sync Now".
+  - `Pairing/PairingModel.swift` / `Pairing/InviteView.swift` — device-A
+    side of the R6 ceremony: `vault.pairInvite()`, show `code1` only as a
+    QR (`PairingQRCode`, plus RvaultKit's `Code1FallbackView` on request),
+    poll `invite.pollJoin()` until device B joins, show the four words
+    (`PairingWordsView`), and after Match poll `invite.approve()` until B's
+    signed match arrives. Don't Match, closing the sheet or leaving the
+    foreground mid-ceremony cancels (burns) it. Surfaces `RVAULT_ERR_SYNC`
+    with a pointer to Settings' "Sync Now".
   - `Devices/DevicesView.swift` — `vault.deviceList()` (marking `is_self`),
     per-device Revoke / Revoke & Rotate (`deviceRevoke(pub:rotate:
     serverURL:)`), and a standalone "Rotate Key Now" (`keyRotate()` + sync);
@@ -187,11 +185,10 @@ as on macOS — **App Group sharing, shared-Keychain Face ID/Touch ID, camera
 access for QR scanning, and real AutoFill only work in a properly signed
 build installed on a device or through TestFlight.**
 
-1. **Apple Developer account + your Team ID.** Set your own Apple team ID
-   in `project.yml` (`DEVELOPMENT_TEAM`, blank in this repo). Signing uses
-   automatic signing (`CODE_SIGN_STYLE: Automatic`); Xcode manages
-   provisioning profiles once the capabilities below exist on the portal
-   for your team.
+1. **Apple Developer account + Team ID.** Signing uses Team `29DD449V42`
+   with automatic signing (`CODE_SIGN_STYLE: Automatic` in `project.yml`);
+   Xcode manages provisioning profiles once the capabilities below exist on
+   the portal for that team.
 2. **Provision the App Group and Keychain-sharing capability** (same
    App Group as macOS, shared across both platforms) for both iOS App IDs:
    - App Group `group.net.rvault.app`.
@@ -201,7 +198,7 @@ build installed on a device or through TestFlight.**
      group `net.rvault.app.shared`.
 3. **Open in Xcode and select a development team.** `make open` (or
    `xcodegen generate && open RvaultIOS.xcodeproj`), then in each target's
-   Signing & Capabilities tab confirm your team is selected and
+   Signing & Capabilities tab confirm Team `29DD449V42` is selected and
    automatic signing resolves without errors (it will prompt to register a
    new device the first time you connect one).
 4. **Install on a physical device.** Connect an iPhone/iPad over

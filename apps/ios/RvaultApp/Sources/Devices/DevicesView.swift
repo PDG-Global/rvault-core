@@ -27,33 +27,42 @@ final class DevicesModel {
         }
         var title: String {
             switch kind {
-            case .revoke: "Revoke this device?"
-            case .revokeAndRotate: "Revoke device and rotate key?"
-            case .rotateKey: "Rotate the vault's encryption key?"
+            case .revoke: "Remove this device?"
+            case .revokeAndRotate: "Remove this device and change the key?"
+            case .rotateKey: "Change the vault's encryption key?"
             }
         }
         var confirmLabel: String {
             switch kind {
-            case .revoke: "Revoke"
-            case .revokeAndRotate: "Revoke & Rotate"
-            case .rotateKey: "Rotate"
+            case .revoke: "Remove"
+            case .revokeAndRotate: "Remove and Change Key"
+            case .rotateKey: "Change Key"
             }
         }
         var message: String {
             switch kind {
             case .revoke:
-                return "This device immediately loses the ability to sync or decrypt future vault updates."
+                return "It can't sync any more and won't get new changes. Passwords it already has stay on it."
             case .revokeAndRotate:
-                return "This device loses access immediately, and the vault's encryption key is rotated so it " +
-                    "can't decrypt future updates even from cached key material."
+                return "It can't sync any more, and the vault gets a new key, so nothing it kept can open new changes. " +
+                    "Use this for a lost or stolen device."
             case .rotateKey:
-                return "Generates a new key-wrapping key and re-wraps the vault key for every currently-approved device."
+                return "Your devices switch to a new key the next time they sync. Nothing else changes."
             }
         }
     }
 
     private(set) var devices: [DeviceEntry] = []
+    /// No signed device list yet (R1+R2): offer "Confirm Your Devices".
+    private(set) var needsGenesis = false
+    /// The ceremony's rows while its sheet is open.
+    var genesisCandidates: [GenesisCandidate]?
     private(set) var errorMessage: String?
+    /// The raw code and core message behind `errorMessage`, shown only
+    /// under "Details" for support. Never the headline.
+    private(set) var errorDetail: String?
+    /// The vault hasn't synced yet, so there's no device list to show.
+    private(set) var neverSynced = false
     private(set) var statusNote: String?
     private(set) var isWorking = false
     var pendingAction: PendingAction?
@@ -66,14 +75,62 @@ final class DevicesModel {
         self.session = session
     }
 
+    /// Opens the ceremony with the current candidate list. Needs a sync
+    /// server: the list comes from it.
+    func startGenesis() async {
+        session.touch()
+        do {
+            guard let url = try await vault.syncServerURL(), !url.isEmpty else {
+                errorMessage = "Set up sync first. The device list comes from the sync server."
+                errorDetail = nil
+                return
+            }
+            genesisCandidates = try await vault.epochGenesisCandidates(serverURL: url)
+            errorMessage = nil
+        } catch {
+            if session.handleVaultChanged(error) { return }
+            fail("Couldn't load your devices.", error)
+        }
+    }
+
+    func commitGenesis(_ confirmed: [(pubkeyHex: String, label: String)], _ admins: [String]) async throws -> GenesisCommitResult {
+        session.touch()
+        return try await vault.epochGenesisCommit(confirmed: confirmed, admins: admins)
+    }
+
+    func finishGenesis(_ result: GenesisCommitResult) async {
+        genesisCandidates = nil
+        statusNote = result.status == "confirmed"
+            ? "Device list confirmed."
+            : "Saved on this device. It will finish the next time rvault syncs."
+        await reload()
+    }
+
+    private func fail(_ message: String, _ error: Error) {
+        errorMessage = message
+        errorDetail = (error as? RvaultError)?.details
+    }
+
     func reload() async {
         session.touch()
         do {
             devices = try await vault.deviceList()
+            neverSynced = false
+            // Offer the ceremony only when the core says no signed list
+            // exists yet; on any error (e.g. a Tampered vault) offer nothing.
+            do { needsGenesis = try await vault.epochState().needsGenesis } catch { needsGenesis = false }
             errorMessage = nil
+            errorDetail = nil
         } catch {
             if session.handleVaultChanged(error) { return }
-            errorMessage = "Couldn't load devices (\(error))."
+            if let e = error as? RvaultError, e.isNeverSynced {
+                neverSynced = true
+                devices = []
+                errorMessage = nil
+                errorDetail = nil
+                return
+            }
+            fail("Couldn't load devices.", error)
         }
     }
 
@@ -118,15 +175,15 @@ final class DevicesModel {
             try await vault.deviceRevoke(pub: device.pubkey_hex, rotate: rotate, serverURL: url)
             if urlFetchFailed {
                 statusNote = rotate
-                    ? "Device revoked and key rotated locally — sync to complete removal on the server."
-                    : "Device revoked locally — sync to complete removal on the server."
+                    ? "Device removed and key changed on this iPhone. It finishes the next time rvault syncs."
+                    : "Device removed on this iPhone. It finishes the next time rvault syncs."
             } else {
-                statusNote = rotate ? "Device revoked and key rotated." : "Device revoked."
+                statusNote = rotate ? "Device removed and key changed." : "Device removed."
             }
             errorMessage = nil
         } catch {
             if session.handleVaultChanged(error) { return }
-            errorMessage = "Couldn't revoke device (\(error))."
+            fail("Couldn't remove the device.", error)
         }
         await reload()
     }
@@ -144,7 +201,7 @@ final class DevicesModel {
             try await vault.keyRotate()
         } catch {
             if session.handleVaultChanged(error) { return }
-            errorMessage = "Couldn't rotate key (\(error))."
+            fail("Couldn't change the key.", error)
             await reload()
             return
         }
@@ -161,64 +218,56 @@ final class DevicesModel {
         if let url, !url.isEmpty {
             let pushed = (try? await vault.sync(serverURL: url)) != nil
             statusNote = pushed
-                ? "Key rotated."
-                : "Key rotated locally — sync to finish updating other devices."
+                ? "Key changed."
+                : "Key changed on this iPhone. Your other devices get it the next time rvault syncs."
         } else if urlFetchFailed {
-            statusNote = "Key rotated locally — sync to finish updating other devices."
+            statusNote = "Key changed on this iPhone. Your other devices get it the next time rvault syncs."
         } else {
             // No server configured at all — a purely local vault, nothing
             // to push, so this genuinely is complete.
-            statusNote = "Key rotated."
+            statusNote = "Key changed."
         }
         await reload()
     }
 }
 
-/// Paired-device list with revoke / revoke+rotate per non-self device and a
-/// standalone "rotate key now" action. Presented from `ItemListView`'s
-/// toolbar menu, only reachable while the vault is unlocked.
+/// The devices that can open this vault: each as a name and its short
+/// code (never the full key), this iPhone marked. Remove is a swipe
+/// action with a plain confirmation; changing the key sits under the list
+/// with one line saying when to use it. Before the first sync there's no
+/// list, so the screen says so and offers sync setup instead of an error.
 struct DevicesView: View {
     let vault: Vault
     let session: VaultSession
+    var onSetUpSync: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @State private var model: DevicesModel
+    @State private var removing: DeviceEntry?
 
-    init(vault: Vault, session: VaultSession) {
+    init(vault: Vault, session: VaultSession, onSetUpSync: (() -> Void)? = nil) {
         self.vault = vault
         self.session = session
+        self.onSetUpSync = onSetUpSync
         _model = State(initialValue: DevicesModel(vault: vault, session: session))
     }
 
     var body: some View {
         NavigationStack {
-            List {
-                if let errorMessage = model.errorMessage {
-                    Text(errorMessage).font(.caption).foregroundStyle(.red)
-                }
-                if let note = model.statusNote {
-                    Text(note).font(.caption).foregroundStyle(.secondary)
-                }
-
-                if model.devices.isEmpty {
-                    Text("No devices yet.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Section("Devices") {
-                        ForEach(model.devices) { device in
-                            DeviceRow(device: device, model: model)
+            Group {
+                if model.neverSynced {
+                    ContentUnavailableView {
+                        Label("No Devices Yet", systemImage: "laptopcomputer.and.iphone")
+                    } description: {
+                        Text("Devices appear here after this vault syncs. Turn on sync to use it on your other devices.")
+                    } actions: {
+                        if let onSetUpSync {
+                            Button("Set Up Sync") { onSetUpSync() }
+                                .buttonStyle(.borderedProminent)
                         }
                     }
-                }
-
-                Section {
-                    Button {
-                        model.pendingAction = .init(kind: .rotateKey)
-                    } label: {
-                        Label("Rotate Key Now", systemImage: "arrow.triangle.2.circlepath")
-                    }
-                    .disabled(model.isWorking)
+                } else {
+                    list
                 }
             }
             .navigationTitle("Devices")
@@ -230,6 +279,33 @@ struct DevicesView: View {
             }
             .task { await model.reload() }
             .refreshable { await model.reload() }
+            .sheet(isPresented: Binding(get: { model.genesisCandidates != nil }, set: { if !$0 { model.genesisCandidates = nil } })) {
+                ConfirmDevicesView(
+                    candidates: model.genesisCandidates ?? [],
+                    selfModel: "iPhone",
+                    commit: { c, a in try await model.commitGenesis(c, a) },
+                    onDone: { r in Task { await model.finishGenesis(r) } },
+                    onCancel: { model.genesisCandidates = nil }
+                )
+                .onAppear { session.pauseAutoLock() }
+                .onDisappear { session.resumeAutoLock() }
+            }
+            .confirmationDialog(
+                "Remove \(removing.map(Self.name) ?? "this device")?",
+                isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+                titleVisibility: .visible,
+                presenting: removing
+            ) { device in
+                Button("Remove Device", role: .destructive) {
+                    model.pendingAction = .init(kind: .revoke(device))
+                }
+                Button("Remove and Change Key", role: .destructive) {
+                    model.pendingAction = .init(kind: .revokeAndRotate(device))
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("Choose Remove and Change Key if the device was lost or stolen.")
+            }
             .alert(
                 model.pendingAction?.title ?? "",
                 isPresented: Binding(
@@ -247,39 +323,101 @@ struct DevicesView: View {
             }
         }
     }
+
+    private var list: some View {
+        List {
+            if let errorMessage = model.errorMessage {
+                Section {
+                    Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                    if let detail = model.errorDetail {
+                        DisclosureGroup("Details") {
+                            Text(detail)
+                                .font(.footnote.monospaced())
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+            }
+            if let note = model.statusNote {
+                Section {
+                    Label(note, systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if model.needsGenesis {
+                Section {
+                    Button {
+                        Task { await model.startGenesis() }
+                    } label: {
+                        Label("Confirm Your Devices", systemImage: "checkmark.shield")
+                    }
+                    .disabled(model.isWorking)
+                } footer: {
+                    Text("rvault now keeps a signed list of the devices that can open this vault. Confirm which ones are yours, once.")
+                }
+            }
+
+            Section {
+                ForEach(model.devices) { device in
+                    DeviceRow(device: device)
+                        .swipeActions(edge: .trailing) {
+                            if !device.is_self {
+                                Button("Remove", role: .destructive) { removing = device }
+                                    .disabled(model.isWorking)
+                            }
+                        }
+                }
+            } header: {
+                Text("This vault opens on")
+            } footer: {
+                if model.devices.count > 1 {
+                    Text("Swipe left on a device to remove it. Each code should match the one in that device's Devices screen.")
+                }
+            }
+
+            Section {
+                Button {
+                    model.pendingAction = .init(kind: .rotateKey)
+                } label: {
+                    Label("Change Encryption Key", systemImage: "key.horizontal")
+                }
+                .disabled(model.isWorking)
+            } footer: {
+                Text("Do this after removing a device you no longer trust.")
+            }
+        }
+    }
+
+    static func name(_ device: DeviceEntry) -> String {
+        "Device \(device.pubkey_hex.uppercased().prefix(4))"
+    }
 }
 
 private struct DeviceRow: View {
     let device: DeviceEntry
-    var model: DevicesModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(device.pubkey_hex)
-                        .font(.system(.callout, design: .monospaced))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if device.is_self {
-                        Text("This device").font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                Spacer()
+        HStack(spacing: 12) {
+            Image(systemName: device.is_self ? "iphone" : "laptopcomputer.and.iphone")
+                .font(.title3)
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 30)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(DevicesView.name(device))
+                Text(ConfirmDevicesModel.fingerprint(device.pubkey_hex))
+                    .font(.footnote.monospaced())
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("Code \(ConfirmDevicesModel.fingerprint(device.pubkey_hex))")
             }
-            if !device.is_self {
-                HStack {
-                    Button("Revoke", role: .destructive) {
-                        model.pendingAction = .init(kind: .revoke(device))
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(model.isWorking)
-                    Button("Revoke & Rotate", role: .destructive) {
-                        model.pendingAction = .init(kind: .revokeAndRotate(device))
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(model.isWorking)
-                }
+            Spacer()
+            if device.is_self {
+                Text("This iPhone")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
         }
         .padding(.vertical, 2)

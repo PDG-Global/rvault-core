@@ -88,6 +88,21 @@ public actor Vault {
         let json = try String(data: JSONEncoder().encode(input), encoding: .utf8) ?? ""
         return try withOutString { out in rvault_add_login(h, json, out) }
     }
+    /// Replaces every field of a login (a nil url/notes/totp clears it).
+    /// A concurrent edit elsewhere becomes a conflict copy on the next
+    /// sync; nothing is dropped. Throws `isDeleted` if it was deleted.
+    public func updateLogin(id: String, _ input: NewLogin) throws {
+        let h = try requireHandle()
+        let json = try String(data: JSONEncoder().encode(input), encoding: .utf8) ?? ""
+        let rc = rvault_update_login(h, id, json)
+        guard rc == 0 else { throw RvaultError.fromLastError(rc) }
+    }
+    /// Deletes an item; the delete syncs to every device.
+    public func deleteItem(id: String) throws {
+        let h = try requireHandle()
+        let rc = rvault_delete_item(h, id)
+        guard rc == 0 else { throw RvaultError.fromLastError(rc) }
+    }
     public func get(id: String) throws -> ItemDetail {
         let h = try requireHandle()
         let json = try withOutString { out in rvault_get(h, id, out) }
@@ -131,6 +146,24 @@ extension Vault {
         let s = try withOutString { out in rvault_sync_server_url(h, out) }
         return s.isEmpty ? nil : s
     }
+    /// The genesis ceremony's confirmation list (R1+R2 E3).
+    public func epochGenesisCandidates(serverURL: String) throws -> [GenesisCandidate] {
+        let h = try requireHandle()
+        return try decode([GenesisCandidate].self, withOutString { out in rvault_epoch_genesis_candidates(h, serverURL, out) })
+    }
+    /// The ceremony's confirm button: build, pin and try to upload the
+    /// signed device list. Every security check runs in core.
+    public func epochGenesisCommit(confirmed: [(pubkeyHex: String, label: String)], admins: [String]) throws -> GenesisCommitResult {
+        let h = try requireHandle()
+        let rows = confirmed.map { ["pubkey_hex": $0.pubkeyHex, "label": $0.label] }
+        let cj = String(data: try JSONSerialization.data(withJSONObject: rows), encoding: .utf8) ?? "[]"
+        let aj = String(data: try JSONSerialization.data(withJSONObject: admins), encoding: .utf8) ?? "[]"
+        return try decode(GenesisCommitResult.self, withOutString { out in rvault_epoch_genesis_commit(h, cj, aj, out) })
+    }
+    public func epochState() throws -> EpochState {
+        let h = try requireHandle()
+        return try decode(EpochState.self, withOutString { out in rvault_epoch_state(h, out) })
+    }
     public func deviceList() throws -> [DeviceEntry] {
         let h = try requireHandle()
         return try decode([DeviceEntry].self, withOutString { out in rvault_device_list(h, out) })
@@ -161,14 +194,25 @@ extension Vault {
         defer { rvault_string_free(code1) }
         return PairInvite(state: st, code1: String(cString: code1), vault: self)
     }
-    // exposed for PairInvite's sas/approve (they need the vault handle):
-    func pairSAS(state: OpaquePointer, code2: String) throws -> String {
+    // exposed for PairInvite's poll/approve (they need the vault handle):
+    func pairPollJoin(state: OpaquePointer) throws -> (String, RvaultVaultHandleBox) {
         let h = try requireHandle()
-        return try withOutString { out in rvault_pair_sas(h, state, code2, out) }
+        var sas: UnsafeMutablePointer<CChar>? = nil
+        var j: OpaquePointer? = nil
+        let rc = rvault_pair_poll_join(h, state, &sas, &j)
+        guard rc == 0, let sas, let j else { throw RvaultError.fromLastError(rc) }
+        defer { rvault_string_free(sas) }
+        return (String(cString: sas), RvaultVaultHandleBox(ptr: j))
     }
-    func pairApprove(state: OpaquePointer, code2: String) throws {
+    /// Best effort: a burn that can't reach the server is still burned
+    /// locally. Errors are not surfaced (the person is already leaving).
+    func pairCancelInvite(state: OpaquePointer) {
+        guard let h = try? requireHandle() else { return }
+        _ = rvault_pair_cancel_invite(h, state)
+    }
+    func pairApprove(state: OpaquePointer, join: RvaultVaultHandleBox) throws {
         let h = try requireHandle()
-        let rc = rvault_pair_approve(h, state, code2)
+        let rc = rvault_pair_approve(h, state, join.ptr)
         guard rc == 0 else { throw RvaultError.fromLastError(rc) }
     }
 }

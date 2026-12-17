@@ -6,13 +6,15 @@
 //! https://signal.org/docs/specifications/x3dh/
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use curve25519_dalek::edwards::CompressedEdwardsY;
 use ed25519_dalek::SigningKey;
 use rand::SeedableRng;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 
-use super::{hkdf_derive, EphemeralKey, IdentityKey, SharedSecret};
+use super::{
+    constant_time_eq, hkdf_derive, EphemeralKey, IdentityKey, SharedSecret, Signature, Verifier,
+    VerifyingKey,
+};
 
 /// Serialize a fixed-size byte array as base64
 fn serialize_base64<S: Serializer, const N: usize>(
@@ -61,10 +63,35 @@ fn deserialize_base64_opt<'de, D: Deserializer<'de>, const N: usize>(
     }
 }
 
+/// The X25519 identity PUBLIC key matching this crate's private-side
+/// identity conversion ([`ed25519_signing_key_to_x25519_private_key`]) —
+/// i.e. `X25519PublicKey` of the X25519 private the same signing key
+/// converts to. A device derives its OWN (it holds the signing key);
+/// a peer MUST take it from the wire, never re-derive it from the Ed25519
+/// public key alone: this crate's conversion maps the 32-byte seed with
+/// X25519 clamping, which is deliberately what the (rvpn-vendored) wire
+/// protocol has always used, and it does NOT equal the birational-map
+/// conversion of the Ed25519 public point — the two disagree, and mixing
+/// them silently breaks the handshake (R6 PR-B pin:
+/// `identity_conversion_public_matches_private_side`).
+pub fn identity_x25519_public_for_identity(identity: &crate::IdentityKey) -> [u8; 32] {
+    let x_priv = X25519StaticSecret::from(ed25519_signing_key_to_x25519_private_key(
+        &identity.signing_key,
+    ));
+    X25519PublicKey::from(&x_priv).to_bytes()
+}
+
 /// Derive an X25519 private key from an Ed25519 signing key.
 ///
 /// This uses the Ed25519 private key seed (the first 32 bytes of the expanded secret)
 /// and applies X25519 clamping to produce a valid X25519 private key.
+///
+/// NOTE (documented, wire-locked): this is NOT the libsodium/Signal
+/// conversion (SHA-512(seed), first half, clamped). It is what the rvpn
+/// wire protocol has always shipped, so it cannot change without a
+/// coordinated migration; the conversion is internally consistent — every
+/// participant derives it the same way — and produces a valid clamped
+/// X25519 keypair, so the handshake's security is unaffected.
 fn ed25519_signing_key_to_x25519_private_key(signing_key: &SigningKey) -> [u8; 32] {
     // The Ed25519 signing key's to_bytes() returns the seed (32 bytes)
     let seed = signing_key.to_bytes();
@@ -80,30 +107,6 @@ fn ed25519_signing_key_to_x25519_private_key(signing_key: &SigningKey) -> [u8; 3
     x25519_private[31] |= 0b0100_0000;
 
     x25519_private
-}
-
-/// Convert an Ed25519 public key to an X25519 public key.
-///
-/// This performs proper point conversion from the Edwards curve (Ed25519)
-/// to the Montgomery curve (X25519) using the birational map:
-/// u = (1 + y) / (1 - y)
-///
-/// The Ed25519 public key is interpreted as a compressed Edwards point,
-/// decompressed, and then converted to Montgomery form.
-#[allow(dead_code)]
-fn ed25519_public_key_to_x25519(ed25519_public: &[u8; 32]) -> crate::Result<[u8; 32]> {
-    // Interpret the Ed25519 public key as a compressed Edwards point
-    let compressed = CompressedEdwardsY(*ed25519_public);
-
-    // Decompress to get the Edwards point
-    let edwards_point = compressed.decompress().ok_or_else(|| {
-        crate::Error::Crypto("Invalid Ed25519 public key: not a valid Edwards point".to_string())
-    })?;
-
-    // Convert to Montgomery form (u-coordinate)
-    let montgomery_point = edwards_point.to_montgomery();
-
-    Ok(montgomery_point.to_bytes())
 }
 
 /// X3DH key bundle (published by server)
@@ -157,6 +160,44 @@ pub struct X3DHPublicBundle {
         deserialize_with = "deserialize_base64_opt"
     )]
     pub rotation_signature: Option<[u8; 64]>,
+}
+
+impl X3DHPublicBundle {
+    /// R6 (spec §6.1): the canonical, length-prefixed, domain-separated
+    /// byte encoding of this bundle, used by the pairing commitment
+    /// (`commit_A`) and the transcript digest. Fields in fixed struct
+    /// order; every field length-prefixed (u32 LE); Option fields carry a
+    /// presence tag (0x00/0x01) BEFORE their bytes so absent and present
+    /// can never encode identically. This encoding is wire-frozen: any
+    /// change silently changes every commitment and transcript digest.
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        fn lp(out: &mut Vec<u8>, bytes: &[u8]) {
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        let mut out = Vec::with_capacity(256);
+        lp(&mut out, b"rvault-x3dh-bundle-v1");
+        lp(&mut out, &self.identity_key);
+        lp(&mut out, &self.identity_x25519_key);
+        lp(&mut out, &self.signed_prekey);
+        lp(&mut out, &self.prekey_signature);
+        match &self.one_time_prekey {
+            Some(k) => {
+                out.push(1);
+                lp(&mut out, k);
+            }
+            None => out.push(0),
+        }
+        lp(&mut out, &self.identity_key_version.to_le_bytes());
+        match &self.rotation_signature {
+            Some(sig) => {
+                out.push(1);
+                lp(&mut out, sig);
+            }
+            None => out.push(0),
+        }
+        out
+    }
 }
 
 fn default_identity_key_version() -> u32 {
@@ -237,25 +278,64 @@ impl X3DHInitiator {
         let ik_client_x25519_public =
             X25519PublicKey::from(&X25519StaticSecret::from(ik_client_x25519_private));
 
+        // R6 (spec §6.4): verify the bundle's prekey signature BEFORE any
+        // DH, and reject a bundle whose signed prekey is the identity key
+        // itself (which would collapse DH1/DH3 to the identity DH). This
+        // verification is sound only because the pairing commitment
+        // (spec §6.1) binds the ENTIRE bundle — including this Ed25519
+        // identity key — before B acts on it; narrowing the commitment
+        // silently orphans this check (§6.1's final paragraph is part of
+        // the design).
+        let bundle_identity_vk =
+            VerifyingKey::from_bytes(&server_bundle.identity_key).map_err(|_| {
+                crate::Error::HandshakeFailed(
+                    "x3dh: bundle identity key is not a valid Ed25519 key".into(),
+                )
+            })?;
+        if constant_time_eq(
+            &server_bundle.signed_prekey,
+            &server_bundle.identity_x25519_key,
+        ) {
+            return Err(crate::Error::HandshakeFailed(
+                "x3dh: bundle signed prekey is the identity key itself".into(),
+            ));
+        }
+        reject_canonical_low_order(&server_bundle.identity_x25519_key)?;
+        reject_canonical_low_order(&server_bundle.signed_prekey)?;
+        if let Some(opk) = &server_bundle.one_time_prekey {
+            reject_canonical_low_order(opk)?;
+        }
+        bundle_identity_vk
+            .verify(
+                &server_bundle.signed_prekey,
+                &Signature::from_bytes(&server_bundle.prekey_signature),
+            )
+            .map_err(|_| {
+                crate::Error::HandshakeFailed(
+                    "x3dh: prekey signature does not verify under the bundle identity key".into(),
+                )
+            })?;
+
         // DH1: IK_client * SPK_server
-        let dh1 = x25519_diffie_hellman(&ik_client_x25519_private, &server_bundle.signed_prekey);
+        let dh1 = x25519_diffie_hellman(&ik_client_x25519_private, &server_bundle.signed_prekey)?;
 
         // DH2: EK_client * IK_server (using the X25519 identity key from server)
         let dh2 = x25519_diffie_hellman(
             &self.ephemeral_key.private_key.to_bytes(),
             &server_bundle.identity_x25519_key,
-        );
+        )?;
 
         // DH3: EK_client * SPK_server
         let dh3 = x25519_diffie_hellman(
             &self.ephemeral_key.private_key.to_bytes(),
             &server_bundle.signed_prekey,
-        );
+        )?;
 
         // DH4: EK_client * OPK_server (if available)
         let dh4 = server_bundle
             .one_time_prekey
-            .map(|opk| x25519_diffie_hellman(&self.ephemeral_key.private_key.to_bytes(), &opk));
+            .map(|opk| x25519_diffie_hellman(&self.ephemeral_key.private_key.to_bytes(), &opk))
+            .transpose()?;
 
         // Concatenate DH results
         let mut dh_concat = Vec::with_capacity(32 * if dh4.is_some() { 4 } else { 3 });
@@ -266,8 +346,13 @@ impl X3DHInitiator {
             dh_concat.extend_from_slice(dh4);
         }
 
-        // Derive shared secret using HKDF
-        let shared_secret = derive_shared_secret(&dh_concat);
+        // Derive shared secret using HKDF, with both Ed25519 identity keys
+        // bound in, initiator-then-responder (R6, spec §6.4)
+        let shared_secret = derive_shared_secret(
+            &dh_concat,
+            &self.identity_key.verifying_key.to_bytes(),
+            &server_bundle.identity_key,
+        );
 
         let material = X3DHMaterial {
             ephemeral_public: self.ephemeral_key.public_key.to_bytes(),
@@ -365,6 +450,32 @@ impl X3DHResponder {
         public.to_bytes()
     }
 
+    /// The public bundle corresponding to this responder's private bundle —
+    /// what the peer publishes as its `join` slot body in the R6 pairing
+    /// ceremony (spec §6.5). Signed prekey is freshly signed here.
+    pub fn public_bundle(&self) -> X3DHPublicBundle {
+        let pb = &self.private_bundle;
+        let identity_key = pb.identity_key.verifying_key().to_bytes();
+        let identity_x25519_key = X25519PublicKey::from(&pb.identity_x25519_key).to_bytes();
+        let signed_prekey = X25519PublicKey::from(&pb.signed_prekey).to_bytes();
+        let prekey_signature = {
+            use ed25519_dalek::Signer as _;
+            pb.identity_key.sign(&signed_prekey).to_bytes()
+        };
+        X3DHPublicBundle {
+            identity_key,
+            identity_x25519_key,
+            signed_prekey,
+            prekey_signature,
+            one_time_prekey: pb
+                .one_time_prekey
+                .as_ref()
+                .map(|k| X25519PublicKey::from(k).to_bytes()),
+            identity_key_version: 1,
+            rotation_signature: None,
+        }
+    }
+
     /// Perform X3DH key agreement (responder side)
     ///
     /// # Arguments
@@ -377,24 +488,29 @@ impl X3DHResponder {
         client_identity_x25519: &[u8; 32],
         client_ephemeral: &[u8; 32],
         used_one_time_prekey: bool,
+        // R6 (spec §6.4): the client's Ed25519 identity key, bound into the
+        // shared-secret derivation in fixed initiator-then-responder order.
+        client_identity_ed25519: &[u8; 32],
     ) -> crate::Result<SharedSecret> {
+        reject_canonical_low_order(client_identity_x25519)?;
+        reject_canonical_low_order(client_ephemeral)?;
         // DH1: SPK_server * IK_client
         let dh1 = x25519_diffie_hellman(
             &self.private_bundle.signed_prekey.to_bytes(),
             client_identity_x25519,
-        );
+        )?;
 
         // DH2: IK_server * EK_client
         let dh2 = x25519_diffie_hellman(
             &self.private_bundle.identity_x25519_key.to_bytes(),
             client_ephemeral,
-        );
+        )?;
 
         // DH3: SPK_server * EK_client
         let dh3 = x25519_diffie_hellman(
             &self.private_bundle.signed_prekey.to_bytes(),
             client_ephemeral,
-        );
+        )?;
 
         // DH4: OPK_server * EK_client (if client used an OTPK)
         let dh4 = if used_one_time_prekey {
@@ -402,6 +518,7 @@ impl X3DHResponder {
                 .one_time_prekey
                 .as_ref()
                 .map(|opk| x25519_diffie_hellman(&opk.to_bytes(), client_ephemeral))
+                .transpose()?
         } else {
             None
         };
@@ -415,7 +532,11 @@ impl X3DHResponder {
             dh_concat.extend_from_slice(dh4);
         }
 
-        let shared_secret = derive_shared_secret(&dh_concat);
+        let shared_secret = derive_shared_secret(
+            &dh_concat,
+            client_identity_ed25519,
+            &self.private_bundle.identity_key.verifying_key().to_bytes(),
+        );
 
         Ok(shared_secret)
     }
@@ -480,23 +601,128 @@ pub struct X3DHMaterial {
     pub one_time_prekey: Option<[u8; 32]>,
 }
 
-/// Perform X25519 Diffie-Hellman
-fn x25519_diffie_hellman(private_key: &[u8; 32], public_key: &[u8; 32]) -> [u8; 32] {
+/// Perform X25519 Diffie-Hellman.
+///
+/// R6 (spec §6.4): contributory check — an all-zero DH output means the
+/// peer's public key is low-order (with clamped X25519 scalars every
+/// low-order input lands here, canonical encoding or not), i.e. the peer
+/// controls the shared value. The comparison is constant-time so the check
+/// leaks nothing about the output, and it runs on EVERY DH, including the
+/// one-time-prekey DH.
+fn x25519_diffie_hellman(private_key: &[u8; 32], public_key: &[u8; 32]) -> crate::Result<[u8; 32]> {
     let private = X25519StaticSecret::from(*private_key);
     let public = X25519PublicKey::from(*public_key);
-    *private.diffie_hellman(&public).as_bytes()
+    let shared = private.diffie_hellman(&public);
+    let bytes = shared.as_bytes();
+    if constant_time_eq(bytes, &[0u8; 32]) {
+        return Err(crate::Error::HandshakeFailed(
+            "x3dh: DH output is all-zero (low-order peer key)".into(),
+        ));
+    }
+    Ok(*bytes)
 }
 
-/// Derive shared secret from DH results
-fn derive_shared_secret(dh_results: &[u8]) -> SharedSecret {
+/// R6 (spec §6.4): reject the canonically-representable low-order public
+/// inputs — the all-zero point and the order-2 point — at input parsing.
+/// This parse-time check is only an early refusal: it deliberately does
+/// NOT cover the order-8 points or the non-canonical p-1/p/p+1 encodings.
+/// The real guarantee is the all-zero DH-OUTPUT check in
+/// [`x25519_diffie_hellman`], which runs on every DH — a clamped scalar
+/// times any small-order point yields zero, so every small-order input is
+/// caught there regardless of encoding. These input rejects just turn the
+/// two most obvious encodings into a clean rejection before the ceremony
+/// runs.
+fn reject_canonical_low_order(public_key: &[u8; 32]) -> crate::Result<()> {
+    let mut order_two = [0u8; 32];
+    order_two[0] = 1;
+    if constant_time_eq(public_key, &[0u8; 32]) || constant_time_eq(public_key, &order_two) {
+        return Err(crate::Error::HandshakeFailed(
+            "x3dh: low-order public point rejected".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Derive the shared secret from the DH results with BOTH Ed25519 identity
+/// public keys bound into the HKDF info (R6, spec §6.4): canonical
+/// length-prefixed encoding (u32 LE length, same byte format as
+/// rvault-proto's `*_signing_bytes` builders), fixed
+/// initiator-then-responder order — NOT sorted, which would hide who is
+/// who — domain string first. A substituted identity key now changes S
+/// itself, not just the SAS. The vendored "R-VPN-v1 X3DH" info is rvpn's
+/// and stays rvpn's; rvault uses its own domain string.
+fn derive_shared_secret(
+    dh_results: &[u8],
+    initiator_identity: &[u8; 32],
+    responder_identity: &[u8; 32],
+) -> SharedSecret {
+    let domain = b"rvault-x3dh-v1";
+    let mut info = Vec::with_capacity(4 + domain.len() + 4 + 32 + 4 + 32);
+    info.extend_from_slice(&(domain.len() as u32).to_le_bytes());
+    info.extend_from_slice(domain);
+    for key in [initiator_identity, responder_identity] {
+        info.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        info.extend_from_slice(key);
+    }
     let mut result = [0u8; 32];
-    let derived = hkdf_derive(&[], dh_results, b"R-VPN-v1 X3DH", 32);
+    let derived = hkdf_derive(&[], dh_results, &info, 32);
     result.copy_from_slice(&derived);
     result
 }
 
 #[cfg(test)]
 mod tests {
+    /// PIN (R6 PR-B): the public-side identity derivation
+    /// ([`identity_x25519_public_for_identity`]) must equal the public key
+    /// of the private-side conversion used inside the handshake. A silent
+    /// divergence here means initiator and responder compute DIFFERENT
+    /// shared secrets with no error — exactly the failure this test exists
+    /// to catch. Mutation: change either conversion and this goes red.
+    #[test]
+    fn identity_conversion_public_matches_private_side() {
+        for _ in 0..8 {
+            let id = crate::IdentityKey::generate();
+            let priv_side_pub = {
+                let x_priv = x25519_dalek::StaticSecret::from(
+                    super::ed25519_signing_key_to_x25519_private_key(&id.signing_key),
+                );
+                x25519_dalek::PublicKey::from(&x_priv).to_bytes()
+            };
+            assert_eq!(
+                priv_side_pub,
+                super::identity_x25519_public_for_identity(&id),
+            );
+        }
+    }
+
+    /// The KDF domain keeps rvault and rvpn secrets apart (gate arm 5,
+    ///): if the domain string ever reverts to the vendored rvpn one
+    /// ("R-VPN-v1 X3DH"), both protocols would derive identical secrets
+    /// from identical DH outputs — a cross-protocol attack. The pin
+    /// derives under the rvpn domain by hand and asserts our secret never
+    /// equals it.
+    #[test]
+    fn the_kdf_domain_keeps_rvault_and_rvpn_secrets_apart() {
+        let dh = [7u8; 32];
+        let ik = [1u8; 32];
+        let rk = [2u8; 32];
+        let ours = derive_shared_secret(&dh, &ik, &rk);
+        let domain = b"R-VPN-v1 X3DH";
+        let mut info = Vec::new();
+        info.extend_from_slice(&(domain.len() as u32).to_le_bytes());
+        info.extend_from_slice(domain);
+        for key in [&ik, &rk] {
+            info.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            info.extend_from_slice(key);
+        }
+        let rvpn = hkdf_derive(&[], &dh, &info, 32);
+        assert_ne!(
+            &ours[..],
+            &rvpn[..],
+            "rvault must never derive under the rvpn X3DH domain"
+        );
+    }
+
     use super::*;
 
     /// New bundles serialize both TOFU fields (version + optional rotation
@@ -573,6 +799,7 @@ mod tests {
                 &material.identity_x25519_public,
                 &material.ephemeral_public,
                 used_otpk,
+                &material.identity_public,
             )
             .unwrap();
 
@@ -581,7 +808,10 @@ mod tests {
     }
 
     /// Test that simulates the bug where server's bundle is missing identity_x25519_key
-    /// This happens when the prekey bundle JSON doesn't include the identity_x25519_key field
+    /// This happens when the prekey bundle JSON doesn't include the identity_x25519_key field.
+    /// R6 (spec §6.4): the ceremony now REFUSES such a bundle outright — a
+    /// zeroed identity_x25519_key is a canonical low-order point, rejected
+    /// at input parsing — instead of silently deriving mismatched secrets.
     #[test]
     fn test_x3dh_handshake_missing_identity_x25519_key() {
         // Create responder (server)
@@ -603,31 +833,13 @@ mod tests {
         // Create initiator (client)
         let initiator = X3DHInitiator::new();
 
-        // Client performs X3DH with the broken bundle (missing identity_x25519_key)
-        let (client_secret, material) = initiator.agree(&server_bundle_broken).unwrap();
-
-        // Server performs X3DH with its actual keys
-        let server_secret = responder
-            .agree(
-                &material.identity_x25519_public,
-                &material.ephemeral_public,
-                false, // no OTPK used
-            )
-            .unwrap();
-
-        // This will FAIL because the client used [0u8; 32] for IK_server
-        // but the server used its actual identity_x25519_key
-        println!("Client secret: {:?}", hex::encode(&client_secret[..8]));
-        println!("Server secret: {:?}", hex::encode(&server_secret[..8]));
-
-        // This assertion should fail, demonstrating the bug
-        if client_secret != server_secret {
-            println!("BUG REPRODUCED: Client and server secrets don't match!");
-            println!("This happens when identity_x25519_key is missing from the prekey bundle");
-        }
-
-        // For the test, we expect them to be different (demonstrating the bug)
-        assert_ne!(client_secret, server_secret, "This demonstrates the bug - secrets should NOT match when identity_x25519_key is missing");
+        // Client performs X3DH with the broken bundle (missing identity_x25519_key):
+        // refused at input parsing — no DH runs against a zeroed key.
+        let err = initiator.agree(&server_bundle_broken).unwrap_err();
+        assert!(
+            format!("{err}").contains("low-order public point"),
+            "unexpected error: {err}"
+        );
     }
 
     /// Test that shows the fix - when identity_x25519_key is properly included
@@ -649,10 +861,133 @@ mod tests {
                 &material.identity_x25519_public,
                 &material.ephemeral_public,
                 false, // no OTPK used
+                &material.identity_public,
             )
             .unwrap();
 
         // Secrets should match when identity_x25519_key is properly included
         assert_eq!(client_secret, server_secret);
+    }
+
+    // ---- R6 pairing-hardening pins (spec §6.4) ----
+
+    /// A bundle whose prekey signature does not verify under its own
+    /// identity key is rejected before any DH. Pin: deleting the verify
+    /// block greens this test.
+    #[test]
+    fn a_forged_prekey_signature_aborts_before_any_dh() {
+        let responder = X3DHResponder::new();
+        let mut bundle = responder.get_public_bundle();
+        bundle.prekey_signature[0] ^= 1;
+        let initiator = X3DHInitiator::new();
+        let err = initiator.agree(&bundle).unwrap_err();
+        assert!(
+            format!("{err}").contains("prekey signature"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// A bundle that uses its identity X25519 key AS the signed prekey
+    /// collapses DH1/DH3 to the identity DH; it is rejected even though
+    /// the identity key can validly sign it.
+    #[test]
+    fn an_identity_key_used_as_its_own_signed_prekey_is_rejected() {
+        let responder = X3DHResponder::new();
+        let mut bundle = responder.get_public_bundle();
+        bundle.signed_prekey = bundle.identity_x25519_key;
+        // Re-sign so only the identity-as-prekey check can reject it.
+        use ed25519_dalek::Signer;
+        bundle.prekey_signature = responder
+            .private_bundle
+            .identity_key
+            .sign(&bundle.signed_prekey)
+            .to_bytes();
+        let initiator = X3DHInitiator::new();
+        let err = initiator.agree(&bundle).unwrap_err();
+        assert!(
+            format!("{err}").contains("identity key itself"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Canonical low-order publics are rejected at input parsing — the
+    /// signed prekey is validly signed so only the low-order input check
+    /// can fire.
+    #[test]
+    fn a_canonical_low_order_point_is_rejected_at_input() {
+        let responder = X3DHResponder::new();
+        let mut bundle = responder.get_public_bundle();
+        bundle.signed_prekey = [0u8; 32];
+        use ed25519_dalek::Signer;
+        bundle.prekey_signature = responder
+            .private_bundle
+            .identity_key
+            .sign(&bundle.signed_prekey)
+            .to_bytes();
+        let initiator = X3DHInitiator::new();
+        let err = initiator.agree(&bundle).unwrap_err();
+        assert!(
+            format!("{err}").contains("low-order public point"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// The contributory check: an all-zero DH output aborts the ceremony.
+    /// Pin: deleting the ct_eq check in `x25519_diffie_hellman` greens it.
+    #[test]
+    fn an_all_zero_dh_output_aborts_the_ceremony() {
+        let private = [7u8; 32];
+        let err = x25519_diffie_hellman(&private, &[0u8; 32]).unwrap_err();
+        assert!(
+            format!("{err}").contains("all-zero"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// The identity binding is ORDERED: swapping initiator/responder keys
+    /// changes the shared secret (fixed initiator-then-responder order).
+    /// Pin: sorting or dropping the order greens it.
+    #[test]
+    fn swapped_roles_yield_a_different_shared_secret() {
+        let dh = [42u8; 96];
+        let a = [1u8; 32];
+        let b = [2u8; 32];
+        assert_ne!(
+            derive_shared_secret(&dh, &a, &b),
+            derive_shared_secret(&dh, &b, &a)
+        );
+    }
+
+    /// Known-answer test for the S derivation, cross-checked against an
+    /// independent Python (RFC 5869) re-implementation. Pins the exact
+    /// derivation — domain string, length-prefix width, field order — so
+    /// reverting ANY of it (e.g. back to the vendored "R-VPN-v1 X3DH"
+    /// info) goes red. Fixed inputs: dh_results = bytes 0..96,
+    /// initiator = [1;32], responder = [2;32].
+    #[test]
+    fn the_shared_secret_derivation_matches_the_known_answer() {
+        let dh: Vec<u8> = (0u8..96).collect();
+        let a = [1u8; 32];
+        let b = [2u8; 32];
+        let expected: [u8; 32] =
+            hex::decode("b4f9d2f1e5b0c9e5b86c6875251dd5b3fe0ad60a306c387f2ff54eeb746278ee")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        assert_eq!(derive_shared_secret(&dh, &a, &b), expected);
+    }
+
+    /// Substituting an identity key changes S itself, not just the SAS.
+    /// Pin: removing the identity keys from the HKDF info greens it.
+    #[test]
+    fn substituting_an_identity_key_changes_the_shared_secret() {
+        let dh = [42u8; 96];
+        let a = [1u8; 32];
+        let b = [2u8; 32];
+        let evil = [3u8; 32];
+        assert_ne!(
+            derive_shared_secret(&dh, &a, &b),
+            derive_shared_secret(&dh, &a, &evil)
+        );
     }
 }

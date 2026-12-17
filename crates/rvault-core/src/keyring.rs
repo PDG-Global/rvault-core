@@ -395,6 +395,17 @@ impl Keyring {
     }
 
     /// The current key's id, by value.
+    /// Held vault keys whose id starts with `tag` (the 4-byte label key
+    /// tag): epoch labels seal under the current key and stay openable
+    /// after rotation, like envelopes; rotated key ids are random, so
+    /// lookup is by tag prefix and the AEAD decides.
+    pub(crate) fn get_by_tag<'a>(&'a self, tag: &'a [u8; 4]) -> impl Iterator<Item = &'a VaultKey> {
+        self.keys
+            .iter()
+            .filter(move |(id, _)| id[..4] == tag[..])
+            .map(|(_, k)| k)
+    }
+
     pub fn current_key_id(&self) -> [u8; 16] {
         self.current
     }

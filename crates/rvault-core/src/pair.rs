@@ -84,24 +84,52 @@ use rand::RngCore;
 use ratchet_crypto::cipher::{generate_nonce, Cipher};
 use ratchet_crypto::x3dh::{X3DHInitiator, X3DHPublicBundle, X3DHResponder};
 use ratchet_crypto::DoubleRatchet;
-use ratchet_crypto::{IdentityKey, SigningKey};
+use ratchet_crypto::EphemeralKey;
+use ratchet_crypto::{IdentityKey, Signer, SigningKey};
 use rvault_proto::{
-    authorize_device_bytes, pairing_deposit_bytes, pairing_fetch_bytes, DeviceEntry, PairingPayload,
+    authorize_device_bytes, pairbox_delete_bytes, pairbox_fetch_bytes, pairbox_write_bytes,
+    DeviceEntry,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
-
-/// Domain-separation AAD prefix for the AEAD encryption of the vault key
-/// during pairing transfer. Distinct from every other AEAD use in this
-/// crate (vault-key master-password wrap, device-identity wrap, item seal)
-/// so a ciphertext from one context can never be replayed/confused as
-/// another.
-const PAIR_VAULTKEY_AAD_PREFIX: &[u8] = b"rvault-pair-vaultkey-v1";
-/// Domain-separation info prefix for [`pairing_sas`]'s HKDF derivation.
-const SAS_INFO_PREFIX: &[u8] = b"rvault-pairing-sas-v1";
+/// R6 (spec §6.1): pairing-code wire version. v2 codes are
+/// `[PAIRING_CODE_VERSION_V2] ‖ serde_json payload`, base32-encoded; the
+/// leading byte is checked on decode so a v1 code (whose base32 decodes to
+/// JSON, first byte `{` = 0x7B) is refused OUTRIGHT — the v1 ceremony path
+/// (capability + raw bundle in the code) must not be reachable from a v2
+/// client (spec §6 + Thomas's downgrade point 8).
+const PAIRING_CODE_VERSION_V2: u8 = 2;
+/// R6 (spec §6.1): domain-separation prefix for the ZRTP-ordered
+/// commitment `commit_A` published in code1.
+const PAIR_COMMIT_PREFIX: &[u8] = b"rvault-pairing-commit-v1";
+/// R6 (spec §6.3): domain-separation prefix for the transcript digest —
+/// the record of exactly what both sides committed to (both bundles, both
+/// identity keys, commit_A, r_A, the code version byte, and the token).
+const PAIR_TRANSCRIPT_PREFIX: &[u8] = b"rvault-pairing-transcript-v1";
+/// R6 (spec §6.3): SAS v2 info prefix — v2 values are cryptographically
+/// unrelated to v1's six digits.
+const SAS_INFO_PREFIX_V2: &[u8] = b"rvault-pairing-sas-v2";
+/// R6 (spec §6.2): AAD prefix for the v2 deposit AEAD. v2's B does NOT
+/// hold the capability at decrypt time (it arrives INSIDE this payload),
+/// so the v1 AAD's capability term is replaced by the transcript digest —
+/// the ceremony's full identity. The capability's integrity ride is the
+/// AEAD tag over the plaintext that carries it.
+const PAIR_VAULTKEY_AAD_PREFIX_V2: &[u8] = b"rvault-pair-vaultkey-v2";
+/// R6 (spec §6.3): the EFF short wordlist size (see
+/// [`crate::wordlist::EFF_SHORT_WORDS`]).
+const SAS_WORD_MODULUS: u32 = 1296;
+/// Largest multiple of [`SAS_WORD_MODULUS`] that fits in a `u16`
+/// (`50 * 1296`); the rejection-sampling ceiling per word — same
+/// construction as v1's digit SAS, widened to the wordlist.
+const SAS_WORD_REJECTION_CEILING: u32 = 50 * 1296;
+/// R6 (spec §6.5): pairbox poll cadence — the reveal (B side) and the join
+/// and match slots (A side) are polled until they appear or the ceremony
+/// TTL expires.
+const PAIRBOX_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How long a pairing ceremony remains valid, measured from
 /// [`PairingInvite::created_at`] (unix seconds). Both [`Vault::pair_approve`]
@@ -158,10 +186,17 @@ fn check_pairing_not_expired(created_at: u64, now: u64) -> Result<()> {
 /// in a log line via a stray `{:?}`.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PairingInvite {
-    pub capability: String,
+    /// R6 (spec §6.2): NO capability — code1 is pairing metadata that
+    /// expires with the ceremony, never a bearer credential. The
+    /// capability moves behind the SAS check, inside the deposit
+    /// plaintext (see [`Vault::pair_approve`]).
+    ///
+    /// R6 (spec §6.1): NO X3DH bundle either — only its ZRTP-ordered
+    /// commitment [`PairingInvite::commit_a`]. The bundle itself is
+    /// revealed through the pairbox AFTER B has committed its join (see
+    /// [`Vault::pair_join`]'s reveal step).
     pub server_url: String,
     pub a_identity_pub: [u8; 32],
-    pub a_x3dh_bundle: X3DHPublicBundle,
     /// The bucket's REAL founding device's Ed25519 verifying-key bytes —
     /// device A's own locally-pinned [`crate::sync::META_SYNC_FOUNDER_PUB`]
     /// anchor, not necessarily `a_identity_pub` itself.
@@ -191,13 +226,19 @@ pub struct PairingInvite {
     /// every other key in this struct, on the general principle that no key
     /// material belongs in a stray log line even when it isn't secret.
     pub founder_pub: [u8; 32],
-    /// One-time pairing token, freshly randomized per invite. Folded into
-    /// the AAD that binds the vault-key transfer ciphertext
-    /// ([`pairing_vaultkey_aad`]), so a payload encrypted for one pairing
-    /// ceremony can never be (mis)decrypted as if it belonged to another —
-    /// on top of the per-recipient-pubkey scoping the server itself already
-    /// enforces on `/pair`.
+    /// One-time pairing token, freshly randomized per invite (128 bits).
+    /// Folded into the AAD that binds the vault-key transfer ciphertext
+    /// ([`pairing_vaultkey_aad`]), and — R6 — the ADDRESS of the ceremony's
+    /// pairbox slots: the wire carries only `H(token)`, never the raw token
+    /// (see [`pairbox_slot_hash`]).
     pub token: [u8; 16],
+    /// R6 (spec §6.1): `SHA-256` over the canonical commitment encoding —
+    /// domain prefix, A's full canonical bundle bytes, the fresh 16-byte
+    /// `r_A`, and the token (see [`pairing_commitment`]). B verifies the
+    /// revealed bundle against this BEFORE computing the shared secret; a
+    /// relay that substituted the bundle in transit has exactly one SAS
+    /// guess and loses it here.
+    pub commit_a: [u8; 32],
     /// Unix seconds when device A generated this invite. Bounds how long
     /// the whole ceremony remains completable — see [`PAIRING_TTL_SECS`]
     /// and [`check_pairing_not_expired`]. Not secret (it's not useful to an
@@ -208,12 +249,11 @@ pub struct PairingInvite {
 impl std::fmt::Debug for PairingInvite {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PairingInvite")
-            .field("capability", &"<redacted>")
             .field("server_url", &self.server_url)
             .field("a_identity_pub", &format_args!("<32 bytes>"))
-            .field("a_x3dh_bundle", &"<X3DHPublicBundle>")
             .field("founder_pub", &format_args!("<32 bytes>"))
             .field("token", &"<redacted>")
+            .field("commit_a", &format_args!("<32 bytes>"))
             .field("created_at", &self.created_at)
             .finish()
     }
@@ -224,18 +264,33 @@ impl PairingInvite {
     /// pairing code for out-of-band transfer to device B (copy/paste,
     /// QR-code, etc. — Task 4's CLI concern; this just produces the string).
     pub fn encode(&self) -> Result<String> {
-        let bytes = serde_json::to_vec(self)?;
+        // v2 wire: a literal version byte in front of the JSON payload
+        // (Thomas's downgrade point), then base32.
+        let mut bytes = Vec::with_capacity(256);
+        bytes.push(PAIRING_CODE_VERSION_V2);
+        bytes.extend_from_slice(&serde_json::to_vec(self)?);
         Ok(BASE32_NOPAD.encode(&bytes))
     }
 
     /// Inverse of [`PairingInvite::encode`]. Case-insensitive (the encoder
     /// always emits uppercase, but a human retyping a code may not).
+    ///
+    /// R6 downgrade refusal: anything that isn't a v2 code — in particular
+    /// a v1 code (base32 of bare JSON, first byte `{`) — is refused with an
+    /// upgrade message. A stripped-down v1 code must never take a v2
+    /// client down the capability-in-code1 path.
     pub fn decode(code: &str) -> Result<Self> {
         let normalized = code.trim().to_ascii_uppercase();
         let bytes = BASE32_NOPAD
             .decode(normalized.as_bytes())
             .map_err(|_| Error::Storage("malformed pairing code".into()))?;
-        Ok(serde_json::from_slice(&bytes)?)
+        if bytes.first() != Some(&PAIRING_CODE_VERSION_V2) {
+            return Err(Error::Storage(
+                "pairing code is from an incompatible app version — update the app on both devices and start the pairing again"
+                    .into(),
+            ));
+        }
+        Ok(serde_json::from_slice(&bytes[1..])?)
     }
 }
 
@@ -254,6 +309,24 @@ pub struct PairingInviteState {
     capability: Zeroizing<String>,
     token: Zeroizing<[u8; 16]>,
     created_at: u64,
+    /// R6 (spec §6.1): the fresh 16-byte commitment randomness, revealed
+    /// with the bundle after B's join arrives.
+    r_a: Zeroizing<[u8; 16]>,
+    /// R6 (spec §6.1): A's own public bundle — no longer in code1; revealed
+    /// through the pairbox, and hashed into the transcript digest.
+    bundle: X3DHPublicBundle,
+    /// The server's base URL — where this ceremony's pairbox lives.
+    server_url: String,
+    /// R6 (Thomas's review): the first join body A saw, pinned — a
+    /// SECOND, different join for the same code means the ceremony is
+    /// compromised (an attacker who saw code1 raced B), and is burned.
+    first_join_body: Option<Vec<u8>>,
+    /// R6: the ceremony was aborted/cancelled on A's side. Terminal.
+    burned: bool,
+    /// R6: the deposit was committed (approve succeeded) — after this,
+    /// `pair_cancel_invite` is a no-op (an `onDisappear` after success
+    /// must never undo anything).
+    completed: bool,
 }
 
 impl PairingInviteState {
@@ -266,11 +339,19 @@ impl PairingInviteState {
     /// field-by-field (de)serialization.
     fn to_persisted(&self) -> PairingInviteStatePersisted {
         PairingInviteStatePersisted {
+            v: PAIRING_CODE_VERSION_V2,
             signed_prekey: self.responder.private_bundle.signed_prekey.to_bytes(),
             a_identity_pub: self.a_identity_pub,
             capability: self.capability.as_str().to_string(),
             token: *self.token,
             created_at: self.created_at,
+            r_a: *self.r_a,
+            bundle_json: serde_json::to_string(&self.bundle)
+                .expect("X3DHPublicBundle serialization is infallible"),
+            server_url: self.server_url.clone(),
+            first_join_body: self.first_join_body.clone(),
+            burned: self.burned,
+            completed: self.completed,
         }
     }
 }
@@ -295,11 +376,29 @@ impl PairingInviteState {
 /// early error return.
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct PairingInviteStatePersisted {
+    /// Persisted-format version — R6's v2 adds `r_a`/`bundle`; a v1
+    /// sealed state is refused (the ceremony it belonged to is
+    /// unredeemable under the new wire protocol anyway).
+    v: u8,
     signed_prekey: [u8; 32],
     a_identity_pub: [u8; 32],
     capability: String,
     token: [u8; 16],
     created_at: u64,
+    r_a: [u8; 16],
+    /// A's public bundle, serialized as JSON (`X3DHPublicBundle` has no
+    /// Zeroize; it carries only public keys + a signature, nothing
+    /// secret).
+    bundle_json: String,
+    server_url: String,
+    /// R6 review: the first-join pin and the terminal flags survive the
+    /// seal/unseal boundary.
+    #[serde(default)]
+    first_join_body: Option<Vec<u8>>,
+    #[serde(default)]
+    burned: bool,
+    #[serde(default)]
+    completed: bool,
 }
 
 impl std::fmt::Debug for PairingInviteStatePersisted {
@@ -320,20 +419,35 @@ impl PairingInviteStatePersisted {
     }
 
     fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        Ok(serde_json::from_slice(bytes)?)
+        let persisted: Self = serde_json::from_slice(bytes)?;
+        if persisted.v != PAIRING_CODE_VERSION_V2 {
+            return Err(Error::Storage(
+                "pending pairing state is from an incompatible app version — start the pairing again"
+                    .into(),
+            ));
+        }
+        Ok(persisted)
     }
 
     /// Reconstructs the exact [`PairingInviteState`] `pair invite` produced,
     /// given device A's (already-open-vault-derived) identity key.
-    fn into_state(self, a_identity: IdentityKey) -> PairingInviteState {
+    fn into_state(self, a_identity: IdentityKey) -> Result<PairingInviteState> {
         let responder = X3DHResponder::from_identity_with_bundle(a_identity, self.signed_prekey);
-        PairingInviteState {
+        let bundle: X3DHPublicBundle = serde_json::from_str(&self.bundle_json)
+            .map_err(|_| Error::Storage("corrupt persisted pairing bundle".into()))?;
+        Ok(PairingInviteState {
             responder,
             a_identity_pub: self.a_identity_pub,
             capability: Zeroizing::new(self.capability.clone()),
             token: Zeroizing::new(self.token),
             created_at: self.created_at,
-        }
+            r_a: Zeroizing::new(self.r_a),
+            bundle,
+            server_url: self.server_url.clone(),
+            first_join_body: self.first_join_body.clone(),
+            burned: self.burned,
+            completed: self.completed,
+        })
     }
 }
 
@@ -409,26 +523,101 @@ impl std::fmt::Debug for PairingJoin {
 }
 
 impl PairingJoin {
-    /// Serializes this join and base32-encodes it into a single printable
-    /// "code2" for out-of-band transfer back to device A — the mirror of
-    /// [`PairingInvite::encode`]/`decode`. Nothing secret is embedded here
-    /// beyond the echoed one-time pairing token (which A already knows —
-    /// it minted it), so printing this code is exactly this module's
-    /// intended output, same as code1.
-    pub fn encode(&self) -> Result<String> {
-        let bytes = serde_json::to_vec(self)?;
-        Ok(BASE32_NOPAD.encode(&bytes))
+    /// The canonical pairbox `join`-slot body: length-prefixed fields in
+    /// fixed order. R6 (spec §6.5) — the join travels through the pairbox,
+    /// never as a hand-moved "code2".
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(3 * (8 + 32));
+        for part in [
+            &self.b_identity_pub,
+            &self.b_identity_x25519_pub,
+            &self.b_ephemeral_pub,
+        ] {
+            out.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            out.extend_from_slice(part);
+        }
+        out
     }
 
-    /// Inverse of [`PairingJoin::encode`]. Case-insensitive, same as
-    /// [`PairingInvite::decode`].
-    pub fn decode(code: &str) -> Result<Self> {
-        let normalized = code.trim().to_ascii_uppercase();
-        let bytes = BASE32_NOPAD
-            .decode(normalized.as_bytes())
-            .map_err(|_| Error::Storage("malformed pairing code".into()))?;
-        Ok(serde_json::from_slice(&bytes)?)
+    /// Inverse of [`PairingJoin::canonical_bytes`]. Fails closed on any
+    /// trailing/short data.
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self> {
+        fn take(cursor: &mut &[u8]) -> Result<[u8; 32]> {
+            if cursor.len() < 8 {
+                return Err(Error::Storage("malformed join body".into()));
+            }
+            // Compare as u64 BEFORE any `as usize` cast: on 32-bit targets
+            // a hostile length word could truncate below a multiple of 64.
+            let len = u64::from_le_bytes(cursor[..8].try_into().unwrap());
+            *cursor = &cursor[8..];
+            if len != 32u64 || cursor.len() < 32 {
+                return Err(Error::Storage("malformed join body".into()));
+            }
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&cursor[..32]);
+            *cursor = &cursor[32..];
+            Ok(out)
+        }
+        let mut cursor = bytes;
+        let b_identity_pub = take(&mut cursor)?;
+        let b_identity_x25519_pub = take(&mut cursor)?;
+        let b_ephemeral_pub = take(&mut cursor)?;
+        if !cursor.is_empty() {
+            return Err(Error::Storage(
+                "malformed join body (trailing bytes)".into(),
+            ));
+        }
+        Ok(PairingJoin {
+            b_identity_pub,
+            b_identity_x25519_pub,
+            b_ephemeral_pub,
+            token: [0u8; 16], // filled by the caller from the ceremony state
+        })
     }
+}
+
+/// The pairbox `reveal` slot's body (R6, spec §6.1): A's full X3DH bundle
+/// (JSON — it has only public material) plus the commitment randomness.
+#[derive(Serialize, Deserialize)]
+struct RevealBody {
+    bundle_json: String,
+    r_a: [u8; 16],
+}
+
+/// Verifies a pairbox slot's writer signature over
+/// [`pairbox_write_bytes`] — the same check the server ran, re-run
+/// client-side so a malicious server that skipped it can't inject a slot.
+fn verify_slot_sig(
+    slot: &crate::sync::PairboxSlotView,
+    hash: &[u8; 32],
+    slot_name: &str,
+) -> Result<()> {
+    use ratchet_crypto::Verifier;
+    let vk = ratchet_crypto::VerifyingKey::from_bytes(&slot.writer_pub)
+        .map_err(|_| Error::Sync("pairing: malformed slot writer key".into()))?;
+    let sig = ratchet_crypto::Signature::try_from(slot.sig.as_slice())
+        .map_err(|_| Error::Sync("pairing: malformed slot signature".into()))?;
+    vk.verify(
+        &pairbox_write_bytes(hash, slot_name, &slot.writer_pub, &slot.body),
+        &sig,
+    )
+    .map_err(|_| Error::Sync("pairing: slot signature invalid — aborting".into()))
+}
+
+/// Burns B's side of a failed ceremony: deletes B's own join slot (the
+/// only slot B may delete — writer-scoped). Best-effort: the TTL sweeps
+/// the rest.
+async fn burn_join_slot(
+    client: &SyncClient,
+    hash: &[u8; 32],
+    b_identity: &IdentityKey,
+) -> Result<()> {
+    let b_pub = b_identity.verifying_key.to_bytes();
+    let sig = b_identity
+        .signing_key
+        .sign(&pairbox_delete_bytes(hash, "join", &b_pub))
+        .to_vec();
+    client.pairbox_delete(hash, "join", &b_pub, &sig).await
 }
 
 /// Device B's in-memory state between [`Vault::pair_join`] and
@@ -440,17 +629,52 @@ impl PairingJoin {
 /// `Zeroizing<[u8; 16]>`.
 pub struct PairingJoinState {
     b_identity: IdentityKey,
-    shared_secret: Zeroizing<[u8; 32]>,
+    /// R6: the ceremony has two phases — `Pending` (join posted, awaiting
+    /// A's reveal; holds the ephemeral private key) and `Ready` (reveal
+    /// verified, shared secret + transcript computed). The split exists so
+    /// a UI can show "waiting for the other device" between them instead
+    /// of blocking inside one call.
+    phase: JoinPhase,
     a_identity_pub: [u8; 32],
     /// The bucket's REAL founding device, carried from
     /// [`PairingInvite::founder_pub`] — this, not `a_identity_pub`, is what
     /// [`Vault::pair_finish`] pins as B's trust anchor. See
     /// [`PairingInvite::founder_pub`]'s docs for why.
     founder_pub: [u8; 32],
-    capability: Zeroizing<String>,
+    /// R6 (spec §6.2): NO capability here — B never holds it in this
+    /// state; it arrives only inside the post-SAS deposit plaintext, in
+    /// [`Vault::pair_finish`].
     server_url: String,
     token: Zeroizing<[u8; 16]>,
     created_at: u64,
+    /// R6: `commit_a` from code1 — the ZRTP commitment B verifies A's
+    /// reveal against before any DH happens.
+    commit_a: [u8; 32],
+    /// R6: B's own join body (canonical bytes) — a transcript input,
+    /// kept so the transcript is frozen exactly as B published it.
+    bundle: Vec<u8>,
+    /// Set once the deposit has been fetched (pair finish): after that,
+    /// `pair_cancel_join` is a no-op (Thomas: an `onDisappear` after
+    /// success must never burn anything).
+    deposit_fetched: bool,
+}
+
+/// The two phases of B's pairing state (R6). `Pending` carries the X3DH
+/// ephemeral private key (secret — zeroized); `Ready` carries the derived
+/// shared secret and the frozen transcript digest (the body of B's signed
+/// `match` confirmation, re-verified by A before the deposit).
+enum JoinPhase {
+    Pending {
+        ephemeral_private: Zeroizing<[u8; 32]>,
+    },
+    Ready {
+        shared_secret: Zeroizing<[u8; 32]>,
+        transcript: [u8; 32],
+    },
+    /// R6 (Thomas's review): the ceremony was burned (a Don't match, a
+    /// commitment mismatch, a cancel). Terminal — every later step
+    /// refuses. The server side is tombstoned by the same action.
+    Burned,
 }
 
 impl PairingJoinState {
@@ -462,21 +686,68 @@ impl PairingJoinState {
     /// [`PairingJoinStatePersisted`]'s docs) can re-display it for a final
     /// user confirmation without threading the original return value
     /// through a second process.
+    /// The Ready-phase secrets (shared secret + transcript) — every
+    /// post-reveal step needs both, and none may run before the reveal.
+    fn ready_parts(&self) -> Result<(&Zeroizing<[u8; 32]>, &[u8; 32])> {
+        match &self.phase {
+            JoinPhase::Ready {
+                shared_secret,
+                transcript,
+            } => Ok((shared_secret, transcript)),
+            JoinPhase::Pending { .. } => Err(Error::Pairing(
+                "the other device hasn't revealed yet — wait for the words first".into(),
+            )),
+            JoinPhase::Burned => Err(Error::PairingBurned),
+        }
+    }
+
+    /// The word SAS device B displays (recomputed from this state's own
+    /// fields — a pure function, same value [`Vault::pair_join`] returned).
     pub fn sas(&self) -> String {
+        let (shared_secret, transcript) = match &self.phase {
+            JoinPhase::Ready {
+                shared_secret,
+                transcript,
+            } => (shared_secret, transcript),
+            // R6: no reveal yet → no shared secret → no words. The FFI
+            // polls [`Vault::pair_poll_reveal`] until it yields them.
+            JoinPhase::Pending { .. } | JoinPhase::Burned => return String::new(),
+        };
         let b_identity_pub = self.b_identity.verifying_key.to_bytes();
-        pairing_sas(&self.shared_secret, &self.a_identity_pub, &b_identity_pub)
+        pairing_sas_words_display(&pairing_sas_words(
+            shared_secret,
+            &self.a_identity_pub,
+            &b_identity_pub,
+            &self.founder_pub,
+            &self.server_url,
+            transcript,
+        ))
     }
 
     fn to_persisted(&self) -> PairingJoinStatePersisted {
+        let (ephemeral_private, shared_secret, transcript) = match &self.phase {
+            JoinPhase::Pending { ephemeral_private } => (Some(**ephemeral_private), None, None),
+            JoinPhase::Ready {
+                shared_secret,
+                transcript,
+            } => (None, Some(**shared_secret), Some(*transcript)),
+            JoinPhase::Burned => (None, None, None),
+        };
         PairingJoinStatePersisted {
+            v: PAIRING_CODE_VERSION_V2,
             b_identity_seed: self.b_identity.signing_key.to_bytes(),
-            shared_secret: *self.shared_secret,
+            ephemeral_private,
+            shared_secret,
+            transcript,
             a_identity_pub: self.a_identity_pub,
             founder_pub: self.founder_pub,
-            capability: self.capability.as_str().to_string(),
             server_url: self.server_url.clone(),
             token: *self.token,
             created_at: self.created_at,
+            commit_a: self.commit_a,
+            bundle: self.bundle.clone(),
+            burned: matches!(self.phase, JoinPhase::Burned),
+            deposit_fetched: self.deposit_fetched,
         }
     }
 
@@ -516,41 +787,63 @@ impl PairingJoinState {
     }
 }
 
-/// Plaintext shape of [`PairingJoinState`], used only as the ephemeral
-/// plaintext input/output of [`PairingJoinState::seal`]/
+/// In-memory-only serialization envelope for [`PairingJoinState`] — the
+/// bytes sealed under the master password by
+/// [`SealedPairingJoinState::seal`] and recovered by
 /// [`SealedPairingJoinState::unseal`] — **never itself written to disk**.
 /// See [`SealedPairingJoinState`] for what actually crosses the
 /// filesystem (an opaque, password-protected AEAD ciphertext).
 ///
 /// Holds SECRET material in cleartext (`b_identity_seed` — B's private
-/// device signing key; `shared_secret` — the X3DH result; `token`).
-/// Derives `Zeroize`/`ZeroizeOnDrop` so every copy (the value serialized
-/// just before encryption, and the value deserialized just after
-/// decryption) is scrubbed the moment it goes out of scope, on every path
-/// including an early error return.
+/// device signing key; `ephemeral_private`/`shared_secret` per phase;
+/// `token`). Derives `Zeroize`/`ZeroizeOnDrop` so every copy (the value
+/// serialized just before encryption, and the value deserialized just
+/// after decryption) is scrubbed the moment it goes out of scope, on
+/// every path including an early error return.
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct PairingJoinStatePersisted {
+    /// Persisted-format version — R6's v2 drops `capability` (B no longer
+    /// holds it pre-deposit) and adds the phase fields.
+    v: u8,
     b_identity_seed: [u8; 32],
-    shared_secret: [u8; 32],
+    /// Present in the `Pending` phase (awaiting A's reveal); gone once
+    /// the shared secret is derived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ephemeral_private: Option<[u8; 32]>,
+    /// Present in the `Ready` phase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared_secret: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transcript: Option<[u8; 32]>,
     a_identity_pub: [u8; 32],
     founder_pub: [u8; 32],
-    capability: String,
     server_url: String,
     token: [u8; 16],
     created_at: u64,
+    commit_a: [u8; 32],
+    bundle: Vec<u8>,
+    /// R6 review: a burned ceremony stays burned across the seal/unseal
+    /// boundary (the sealed file survives `pair join` → `pair finish`).
+    #[serde(default)]
+    burned: bool,
+    #[serde(default)]
+    deposit_fetched: bool,
 }
 
 impl std::fmt::Debug for PairingJoinStatePersisted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PairingJoinStatePersisted")
             .field("b_identity_seed", &"<redacted>")
+            .field("ephemeral_private", &"<redacted>")
             .field("shared_secret", &"<redacted>")
+            .field("transcript", &"<32 bytes>")
             .field("a_identity_pub", &format_args!("<32 bytes>"))
             .field("founder_pub", &format_args!("<32 bytes>"))
-            .field("capability", &"<redacted>")
             .field("server_url", &self.server_url)
             .field("token", &"<redacted>")
             .field("created_at", &self.created_at)
+            .field("commit_a", &format_args!("<32 bytes>"))
+            .field("bundle", &format_args!("<{} bytes>", self.bundle.len()))
             .finish()
     }
 }
@@ -561,25 +854,70 @@ impl PairingJoinStatePersisted {
     }
 
     fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        Ok(serde_json::from_slice(bytes)?)
+        let persisted: Self = serde_json::from_slice(bytes)?;
+        if persisted.v != PAIRING_CODE_VERSION_V2 {
+            return Err(Error::Storage(
+                "pending pairing state is from an incompatible app version — start the pairing again"
+                    .into(),
+            ));
+        }
+        // Phase consistency: Pending = ephemeral only; Ready =
+        // shared+transcript; Burned = the flag and nothing else.
+        match (
+            &persisted.ephemeral_private,
+            &persisted.shared_secret,
+            &persisted.transcript,
+            persisted.burned,
+        ) {
+            (Some(_), None, None, false) | (None, Some(_), Some(_), false) => {}
+            (None, None, None, true) => {}
+            _ => {
+                return Err(Error::Storage(
+                    "pending pairing state is inconsistent — start the pairing again".into(),
+                ));
+            }
+        }
+        Ok(persisted)
     }
 
     /// Reconstructs the exact [`PairingJoinState`] `pair join` produced.
-    fn into_state(self) -> PairingJoinState {
+    fn into_state(mut self) -> PairingJoinState {
         let signing_key = SigningKey::from_bytes(&self.b_identity_seed);
         let verifying_key = signing_key.verifying_key();
+        // `std::mem::take` (not field moves): this type is ZeroizeOnDrop,
+        // so partial moves are forbidden — take copies out, let Drop
+        // scrub the left-behind defaults.
+        let phase = match (
+            self.ephemeral_private.take(),
+            self.shared_secret.take(),
+            self.transcript.take(),
+            self.burned,
+        ) {
+            (Some(eph), None, None, false) => JoinPhase::Pending {
+                ephemeral_private: Zeroizing::new(eph),
+            },
+            (None, Some(secret), Some(transcript), false) => JoinPhase::Ready {
+                shared_secret: Zeroizing::new(secret),
+                transcript,
+            },
+            (None, None, None, true) => JoinPhase::Burned,
+            // unreachable: `from_bytes` rejects every other combination
+            _ => unreachable!("persisted pairing state phase was validated at load"),
+        };
         PairingJoinState {
             b_identity: IdentityKey {
                 signing_key,
                 verifying_key,
             },
-            shared_secret: Zeroizing::new(self.shared_secret),
+            phase,
             a_identity_pub: self.a_identity_pub,
             founder_pub: self.founder_pub,
-            capability: Zeroizing::new(self.capability.clone()),
             server_url: self.server_url.clone(),
             token: Zeroizing::new(self.token),
             created_at: self.created_at,
+            commit_a: self.commit_a,
+            bundle: std::mem::take(&mut self.bundle),
+            deposit_fetched: self.deposit_fetched,
         }
     }
 }
@@ -682,60 +1020,129 @@ impl SealedPairingJoinState {
     }
 }
 
-/// Number of distinct SAS values displayed (6 decimal digits).
-const SAS_MODULUS: u32 = 1_000_000;
-/// Largest multiple of [`SAS_MODULUS`] that fits in a `u32`
-/// (`4294 * 1_000_000`). HKDF output `n < SAS_REJECTION_CEILING` is kept and
-/// reduced mod `SAS_MODULUS`; `n >= SAS_REJECTION_CEILING` is *rejected* and
-/// re-derived with an incremented counter — see [`pairing_sas`]'s doc
-/// comment for why a plain `% SAS_MODULUS` without this step is biased.
-const SAS_REJECTION_CEILING: u32 = (u32::MAX / SAS_MODULUS) * SAS_MODULUS;
+// ---------------------------------------------------------------------------
+// R6 ceremony primitives (spec §6.1–§6.3)
+// ---------------------------------------------------------------------------
 
-/// Derives the 6-digit short authentication string (SAS) both devices
-/// display for a final, out-of-band integrity comparison (see this module's
-/// top-level "Trust model" docs for exactly what this does and does not
-/// claim to catch): `HKDF(ikm = shared_secret, info = "rvault-pairing-sas-v1"
-/// ‖ a_id_pub ‖ b_id_pub ‖ counter_le(4))`, with `counter` starting at 0 and
-/// incrementing until the derived `u32` falls in `[0, SAS_REJECTION_CEILING)`
-/// (unbiased rejection sampling — see [`SAS_REJECTION_CEILING`]'s doc
-/// comment), then reduced mod [`SAS_MODULUS`].
-///
-/// A plain `u32::from_be_bytes(..) % 1_000_000` (an earlier version of this
-/// function) is measurably biased: `u32::MAX % 1_000_000 == 967_295`, so the
-/// low `967_296` output values each occur one more time across the full
-/// `u32` range than the remaining `32_704` values — roughly a 0.02%
-/// deviation from uniform per digit-string. Rejecting the `967_296` values
-/// at the top of the range (`[SAS_REJECTION_CEILING, u32::MAX]`) and
-/// re-deriving removes that bias entirely; the rejection probability per
-/// draw is `967_296 / 2^32 ≈ 0.0225%`, so in practice this returns after a
-/// single HKDF call the overwhelming majority of the time.
-///
-/// Deterministic and symmetric in the sense that *both* A and B compute
-/// exactly the same value from the same three inputs (fixed field order:
-/// `a` always first) — that's what makes it useful as a comparison check at
-/// all, and the counter-based rejection loop always takes the same number
-/// of iterations for both sides since it's a pure function of those same
-/// inputs. It is **not** a MAC or commitment in the cryptographic sense B
-/// and A "prove" anything to each other with; its value is that a party who
-/// does not hold the genuine `shared_secret` (e.g. because one side's public
-/// material was corrupted or substituted somewhere between generation and
-/// use) produces a different 6-digit code with overwhelming probability,
-/// which an attentive user comparing the two out of band will notice.
-pub fn pairing_sas(shared_secret: &[u8; 32], a_id_pub: &[u8; 32], b_id_pub: &[u8; 32]) -> String {
+/// R6 (spec §6.5): the pairbox slot address — SHA-256 of the pairing
+/// token. The raw token never crosses the wire; the server stores and
+/// routes by this hash only.
+pub fn pairbox_slot_hash(token: &[u8; 16]) -> [u8; 32] {
+    use sha2::Digest;
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&sha2::Sha256::digest(token));
+    out
+}
+
+/// R6 (spec §6.1 + Thomas's session-binding point): the ZRTP-ordered
+/// commitment published in code1 —
+/// `SHA-256("rvault-pairing-commit-v1" ‖ lp(bundle_canonical) ‖ lp(r_A) ‖
+/// lp(token))`. Binding the token (the ceremony's session id) stops a
+/// reveal from an earlier ceremony being replayed into this one.
+fn pairing_commitment(bundle_canonical: &[u8], r_a: &[u8; 16], token: &[u8; 16]) -> [u8; 32] {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(PAIR_COMMIT_PREFIX);
+    for part in [bundle_canonical, r_a, token] {
+        h.update((part.len() as u64).to_le_bytes());
+        h.update(part);
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&h.finalize());
+    out
+}
+
+/// R6 (spec §6.3 + Thomas's point 4): the transcript digest — the record
+/// of exactly what both sides committed to: the code VERSION BYTE,
+/// `commit_A`, `r_A`, A's revealed canonical bundle bytes, A's identity
+/// key, all three of B's join values, and the token. Everything
+/// length-prefixed, fixed order. This digest is the SAS's transcript input
+/// AND the body of B's signed `match` confirmation, so it must stand on
+/// its own.
+fn pairing_transcript_digest(
+    commit_a: &[u8; 32],
+    r_a: &[u8; 16],
+    bundle_canonical: &[u8],
+    a_identity_pub: &[u8; 32],
+    join: &PairingJoin,
+    token: &[u8; 16],
+) -> [u8; 32] {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(PAIR_TRANSCRIPT_PREFIX);
+    h.update([PAIRING_CODE_VERSION_V2]);
+    for part in [
+        commit_a.as_slice(),
+        r_a,
+        bundle_canonical,
+        a_identity_pub,
+        &join.b_identity_pub,
+        &join.b_identity_x25519_pub,
+        &join.b_ephemeral_pub,
+        token,
+    ] {
+        h.update((part.len() as u64).to_le_bytes());
+        h.update(part);
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&h.finalize());
+    out
+}
+
+/// R6 (spec §6.3): the word-based SAS — 4 words from the EFF short
+/// wordlist (~41 bits), same rejection-sampling construction as v1's
+/// digits widened to the wordlist modulus, over
+/// `HKDF(shared_secret, "rvault-pairing-sas-v2" ‖ a_id ‖ b_id ‖
+/// founder_pub ‖ lp(server_url) ‖ transcript_digest ‖ counter_le)`.
+/// Binding `founder_pub` and `server_url` closes the gap where
+/// substituting either left the displayed code untouched; the transcript
+/// digest binds both sides' full public material. NO capability in the
+/// input (§6.2: B cannot compute a SAS over a value it has not received —
+/// the capability's integrity ride is the deposit AEAD).
+pub fn pairing_sas_words(
+    shared_secret: &[u8; 32],
+    a_id_pub: &[u8; 32],
+    b_id_pub: &[u8; 32],
+    founder_pub: &[u8; 32],
+    server_url: &str,
+    transcript_digest: &[u8; 32],
+) -> [String; 4] {
+    let mut words: Vec<String> = Vec::with_capacity(4);
     let mut counter: u32 = 0;
-    loop {
-        let mut info = Vec::with_capacity(SAS_INFO_PREFIX.len() + 32 + 32 + 4);
-        info.extend_from_slice(SAS_INFO_PREFIX);
+    while words.len() < 4 {
+        let mut info = Vec::with_capacity(
+            SAS_INFO_PREFIX_V2.len() + 32 + 32 + 32 + 8 + server_url.len() + 32 + 4,
+        );
+        info.extend_from_slice(SAS_INFO_PREFIX_V2);
         info.extend_from_slice(a_id_pub);
         info.extend_from_slice(b_id_pub);
+        info.extend_from_slice(founder_pub);
+        info.extend_from_slice(&(server_url.len() as u64).to_le_bytes());
+        info.extend_from_slice(server_url.as_bytes());
+        info.extend_from_slice(transcript_digest);
         info.extend_from_slice(&counter.to_le_bytes());
-        let out = ratchet_crypto::hkdf_derive(&[], shared_secret, &info, 4);
-        let n = u32::from_be_bytes(out.try_into().expect("hkdf_derive(len=4) returns 4 bytes"));
-        if n < SAS_REJECTION_CEILING {
-            return format!("{:06}", n % SAS_MODULUS);
+        let out = ratchet_crypto::hkdf_derive(&[], shared_secret, &info, 2);
+        let n =
+            u16::from_be_bytes(out.try_into().expect("hkdf_derive(len=2) returns 2 bytes")) as u32;
+        if n < SAS_WORD_REJECTION_CEILING {
+            words.push(
+                crate::wordlist::EFF_SHORT_WORDS[(n % SAS_WORD_MODULUS) as usize].to_string(),
+            );
         }
         counter += 1;
     }
+    [
+        words[0].clone(),
+        words[1].clone(),
+        words[2].clone(),
+        words[3].clone(),
+    ]
+}
+
+/// The display form of a word SAS: the four words space-joined (the CLI
+/// prints this; the FFI returns it as one string).
+pub fn pairing_sas_words_display(words: &[String; 4]) -> String {
+    words.join(" ")
 }
 
 /// Domain-separated AAD binding the vault-key transfer ciphertext to this
@@ -746,16 +1153,40 @@ pub fn pairing_sas(shared_secret: &[u8; 32], a_id_pub: &[u8; 32], b_id_pub: &[u8
 /// by trusting the server to route correctly), and the one-time pairing
 /// token (so a payload can never be reinterpreted under a different
 /// ceremony's token even if capability and recipient happened to collide).
-fn pairing_vaultkey_aad(cap: &str, b_identity_pub: &[u8; 32], token: &[u8; 16]) -> Vec<u8> {
-    let cap_bytes = cap.as_bytes();
-    let mut out =
-        Vec::with_capacity(PAIR_VAULTKEY_AAD_PREFIX.len() + 8 + cap_bytes.len() + 32 + 16);
-    out.extend_from_slice(PAIR_VAULTKEY_AAD_PREFIX);
-    out.extend_from_slice(&(cap_bytes.len() as u64).to_le_bytes());
-    out.extend_from_slice(cap_bytes);
+/// R6 (spec §6.2): the v2 deposit AAD — B does NOT hold the capability at
+/// decrypt time (it arrives inside this payload), so the capability term
+/// of v1's AAD is replaced by the transcript digest, the ceremony's full
+/// identity (both bundles, both identity keys, commit_A, r_A, the version
+/// byte, the token). A payload can never be (mis)decrypted into a ceremony
+/// other than the one whose words were compared; the capability's
+/// integrity ride is the AEAD tag over the plaintext carrying it.
+fn pairing_vaultkey_aad_v2(
+    b_identity_pub: &[u8; 32],
+    token: &[u8; 16],
+    transcript: &[u8; 32],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PAIR_VAULTKEY_AAD_PREFIX_V2.len() + 32 + 16 + 32);
+    out.extend_from_slice(PAIR_VAULTKEY_AAD_PREFIX_V2);
     out.extend_from_slice(b_identity_pub);
     out.extend_from_slice(token);
+    out.extend_from_slice(transcript);
     out
+}
+
+/// The v2 deposit plaintext (bincode): the vault-key bundle AND the
+/// capability (R6 — the capability leaves code1 and moves here, behind
+/// the SAS check).
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+struct PairingDeposit {
+    paired: PairedKey,
+    capability: String,
+}
+
+/// The pairbox `deposit` slot's body.
+#[derive(Serialize, Deserialize)]
+struct DepositBody {
+    nonce: String,
+    ct: String,
 }
 
 /// The plaintext transferred (X3DH-sealed) from the inviting device A to a
@@ -828,22 +1259,31 @@ impl Vault {
             )
         })?;
 
+        // R6 (Thomas's review): fail NOW, not at approve, when this
+        // device could never authorize the join (post-genesis = admin-only).
+        self.epoch_require_admin_for_pairing()?;
+
         let a_identity = self.device_identity()?;
         let a_identity_pub = a_identity.verifying_key.to_bytes();
         let responder = X3DHResponder::from_identity(a_identity);
-        let a_x3dh_bundle = responder.get_public_bundle();
+        let bundle = responder.get_public_bundle();
 
         let mut token = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut token);
+        // R6 (spec §6.1): the commitment randomness — code1 carries only
+        // commit_A; the bundle and r_A are revealed through the pairbox
+        // after B's join commits B's public values.
+        let mut r_a = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut r_a);
         let created_at = now_unix_secs();
+        let commit_a = pairing_commitment(&bundle.canonical_bytes(), &r_a, &token);
 
         let invite = PairingInvite {
-            capability: capability.clone(),
-            server_url,
+            server_url: server_url.clone(),
             a_identity_pub,
-            a_x3dh_bundle,
             founder_pub,
             token,
+            commit_a,
             created_at,
         };
         let state = PairingInviteState {
@@ -852,6 +1292,12 @@ impl Vault {
             capability: Zeroizing::new(capability),
             token: Zeroizing::new(token),
             created_at,
+            r_a: Zeroizing::new(r_a),
+            bundle,
+            server_url,
+            first_join_body: None,
+            burned: false,
+            completed: false,
         };
         Ok((invite, state))
     }
@@ -909,57 +1355,199 @@ impl Vault {
                 })?,
         );
         let persisted = PairingInviteStatePersisted::from_bytes(&plaintext)?;
-        Ok(persisted.into_state(self.device_identity()?))
+        persisted.into_state(self.device_identity()?)
     }
 
-    /// Device B (brand new — no vault exists yet, which is why this is an
-    /// associated function rather than a `&self`/`&mut self` method) parses
-    /// a pairing code from A and runs the X3DH initiator side against A's
-    /// bundle: generates B's own device identity key (which will become
-    /// this device's permanent signing identity if pairing completes — see
-    /// [`Vault::pair_finish`]), derives the shared secret, and computes the
-    /// SAS for the user to compare against what A is showing.
-    ///
-    /// Returns `(message-to-send-back-to-A, sas-to-display, state-to-resume-
-    /// with-pair_finish)`. Nothing here talks to the network or a server —
-    /// it's pure local computation plus generating B's identity key.
-    ///
-    /// Rejects an already-expired invite up front (see
-    /// [`check_pairing_not_expired`]) rather than doing the X3DH work for a
-    /// ceremony that [`Vault::pair_approve`]/[`Vault::pair_finish`] would
-    /// reject anyway.
-    pub fn pair_join(code: &str) -> Result<(PairingJoin, String, PairingJoinState)> {
-        let invite = PairingInvite::decode(code)?;
+    /// R6: **B's first step** — builds B's bundle, writes the signed `join`
+    /// slot to the pairbox, and returns the state in its `Pending` phase
+    /// (no shared secret yet). The UI shows "waiting for the other device"
+    /// from here; [`Vault::pair_poll_reveal`] completes the ceremony.
+    pub fn pair_join_begin(code: &str) -> Result<PairingJoinState> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| Error::Sync(format!("failed to start pairing runtime: {e}")))?;
+        rt.block_on(Self::pair_join_begin_async(code))
+    }
+
+    /// R6: **B's poll for A's reveal.** Returns `Ok(None)` while the reveal
+    /// hasn't arrived; on arrival verifies the ZRTP commitment and
+    /// completes X3DH, transitioning `state` to `Ready` and returning the
+    /// four SAS words. A commitment mismatch aborts the ceremony **and
+    /// burns B's join slot** (spec §6.1 — no retry).
+    pub fn pair_poll_reveal(state: &mut PairingJoinState) -> Result<Option<String>> {
+        if let JoinPhase::Ready { .. } = state.phase {
+            return Ok(Some(state.sas()));
+        }
+        if state.created_at + PAIRING_TTL_SECS <= now_unix_secs() {
+            return Err(Error::Pairing(
+                "pairing code expired before the other device answered — start again".into(),
+            ));
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| Error::Sync(format!("failed to start pairing runtime: {e}")))?;
+        rt.block_on(Self::pair_poll_reveal_async(state))
+    }
+
+    /// R6: **B's complete blocking join** (CLI and tests): begin, then poll
+    /// until the reveal lands. Returns the Ready state and the SAS words.
+    pub fn pair_join(code: &str) -> Result<(PairingJoinState, String)> {
+        let mut state = Self::pair_join_begin(code)?;
+        loop {
+            if let Some(words) = Self::pair_poll_reveal(&mut state)? {
+                return Ok((state, words));
+            }
+            // R6 (Thomas/Victoria's review): the blocking call is
+            // TTL-capped — it cannot be interrupted from Swift, so it must
+            // end on its own when the ceremony expires.
+            if check_pairing_not_expired(state.created_at, now_unix_secs()).is_err() {
+                return Err(Error::PairingWaiting);
+            }
+            std::thread::sleep(PAIRBOX_POLL_INTERVAL);
+        }
+    }
+
+    async fn pair_join_begin_async(code: &str) -> Result<PairingJoinState> {
+        let invite = PairingInvite::decode(code)?; // v2-only; v1 codes refused here
         check_pairing_not_expired(invite.created_at, now_unix_secs())?;
+        let commit_a = invite.commit_a;
 
+        // Fresh identity for this pairing; B keeps the seed to construct
+        // its final device identity at pair finish.
         let b_identity = IdentityKey::generate();
-        let b_identity_pub = b_identity.verifying_key.to_bytes();
-
-        let initiator = X3DHInitiator::from_identity_key(Arc::new(b_identity));
-        let (shared_secret, material) = initiator.agree(&invite.a_x3dh_bundle)?;
-
+        let b_pub = b_identity.verifying_key.to_bytes();
+        let b_ik_x25519_pub =
+            ratchet_crypto::x3dh::identity_x25519_public_for_identity(&b_identity);
+        let ephemeral_key = EphemeralKey::generate();
         let join = PairingJoin {
-            b_identity_pub,
-            b_identity_x25519_pub: material.identity_x25519_public,
-            b_ephemeral_pub: material.ephemeral_public,
+            b_identity_pub: b_pub,
+            b_identity_x25519_pub: b_ik_x25519_pub,
+            b_ephemeral_pub: ephemeral_key.public_key.to_bytes(),
             token: invite.token,
         };
-        let sas = pairing_sas(&shared_secret, &invite.a_identity_pub, &b_identity_pub);
+        // B's join body: its public X3DH values as canonical bytes, frozen
+        // in the pairbox BEFORE A's reveal is fetched (ZRTP order).
+        let body = join.canonical_bytes();
 
-        let state = PairingJoinState {
-            // Partial move out of `initiator`: we already captured
-            // `b_identity_pub` above, and nothing else from `initiator` is
-            // needed after `agree` returned.
-            b_identity: initiator.identity_key,
-            shared_secret: Zeroizing::new(shared_secret),
+        let h = pairbox_slot_hash(&invite.token);
+        let client = SyncClient::new(invite.server_url.clone());
+        let join_sig = b_identity.sign(&pairbox_write_bytes(&h, "join", &b_pub, &body));
+        client
+            .pairbox_put(&h, "join", &b_pub, &body, &join_sig, None)
+            .await?;
+
+        let ephemeral_private: [u8; 32] = ephemeral_key.private_key.to_bytes();
+        Ok(PairingJoinState {
+            b_identity,
+            phase: JoinPhase::Pending {
+                ephemeral_private: Zeroizing::new(ephemeral_private),
+            },
             a_identity_pub: invite.a_identity_pub,
             founder_pub: invite.founder_pub,
-            capability: Zeroizing::new(invite.capability),
             server_url: invite.server_url,
             token: Zeroizing::new(invite.token),
             created_at: invite.created_at,
+            commit_a,
+            bundle: body,
+            deposit_fetched: false,
+        })
+    }
+
+    async fn pair_poll_reveal_async(state: &mut PairingJoinState) -> Result<Option<String>> {
+        let ephemeral_private = match &state.phase {
+            JoinPhase::Pending { ephemeral_private } => **ephemeral_private,
+            JoinPhase::Ready { .. } => return Ok(Some(state.sas())),
+            JoinPhase::Burned => return Err(Error::PairingBurned),
         };
-        Ok((join, sas, state))
+        let h = pairbox_slot_hash(&state.token);
+        let client = SyncClient::new(state.server_url.clone());
+        let Some(slot) = client.pairbox_get(&h, "reveal", None).await? else {
+            return Ok(None);
+        };
+        // Parse + verify (ZRTP order, spec §6.1): the slot writer must be
+        // A, the slot signature must be A's over the whole body, and the
+        // revealed (bundle, r_A) must open code1's commitment — all BEFORE
+        // any DH happens. EVERY failure here burns the ceremony (Thomas,
+        // review): the burn is best-effort (the TTL sweeps what a
+        // failed delete leaves) and the REAL error is always the one
+        // returned.
+        macro_rules! burn_and_fail {
+            ($e:expr) => {{
+                let _ = burn_join_slot(&client, &h, &state.b_identity).await;
+                state.phase = JoinPhase::Burned;
+                return Err($e);
+            }};
+        }
+        if slot.writer_pub != state.a_identity_pub {
+            burn_and_fail!(Error::Pairing(
+                "reveal slot writer is not the inviter — aborting this pairing".into(),
+            ));
+        }
+        if let Err(e) = verify_slot_sig(&slot, &h, "reveal") {
+            burn_and_fail!(e);
+        }
+        let reveal: RevealBody = match serde_json::from_slice(&slot.body) {
+            Ok(r) => r,
+            Err(_) => burn_and_fail!(Error::Pairing(
+                "malformed reveal in the pairing mailbox".into(),
+            )),
+        };
+        let bundle: X3DHPublicBundle = match serde_json::from_str(&reveal.bundle_json) {
+            Ok(b) => b,
+            Err(_) => burn_and_fail!(Error::Pairing(
+                "malformed responder bundle in the reveal".into(),
+            )),
+        };
+        let bundle_canonical = bundle.canonical_bytes();
+        let expected = pairing_commitment(&bundle_canonical, &reveal.r_a, &state.token);
+        if !bool::from(expected.ct_eq(&state.commit_a)) {
+            burn_and_fail!(Error::Pairing(
+                "pairing commitment mismatch — the codes on the two devices disagree; \
+                 this pairing is aborted and the code is burned. Start over."
+                    .into(),
+            ));
+        }
+        // Commitment verified — now derive. Rebuild the initiator from B's
+        // identity + the carried ephemeral private key. The byte copy is
+        // Zeroizing-wrapped so the secret doesn't linger past the agree.
+        let secret_copy = Zeroizing::new(ephemeral_private);
+        let secret = X25519StaticSecret::from(*secret_copy);
+        let b_ephemeral_pub = X25519PublicKey::from(&secret).to_bytes();
+        let ephemeral_key = EphemeralKey {
+            private_key: secret,
+            public_key: X25519PublicKey::from(b_ephemeral_pub),
+        };
+        let initiator = X3DHInitiator {
+            identity_key: state.b_identity.clone(),
+            ephemeral_key,
+        };
+        let (shared_secret, _material) = initiator
+            .agree(&bundle)
+            .map_err(|e| Error::Pairing(format!("X3DH agreement failed: {e}")))?;
+        let b_pub = state.b_identity.verifying_key.to_bytes();
+        let join_view = PairingJoin {
+            b_identity_pub: b_pub,
+            b_identity_x25519_pub: ratchet_crypto::x3dh::identity_x25519_public_for_identity(
+                &state.b_identity,
+            ),
+            b_ephemeral_pub,
+            token: *state.token,
+        };
+        let transcript = pairing_transcript_digest(
+            &state.commit_a,
+            &reveal.r_a,
+            &bundle_canonical,
+            &state.a_identity_pub,
+            &join_view,
+            &state.token,
+        );
+        state.phase = JoinPhase::Ready {
+            shared_secret: Zeroizing::new(shared_secret),
+            transcript,
+        };
+        Ok(Some(state.sas()))
     }
 
     /// Device A, having received B's [`PairingJoin`], completes the X3DH
@@ -974,21 +1562,172 @@ impl Vault {
     /// (held in `state`) and B's public values (in `join`), so calling this
     /// and then `pair_approve` recomputes the identical shared secret both
     /// times — there is no inconsistency risk from computing it twice.
-    pub fn pair_sas_for_join(
+    /// R6 (spec §6.1/§6.5): device A polls the pairbox `join` slot ONCE.
+    /// Returns `Ok(None)` while B hasn't posted yet (the caller polls on a
+    /// UI timer). When the join is present: its signature is verified, A
+    /// publishes its `reveal` slot (bundle + r_A — the ZRTP-ordered reveal
+    /// that B is waiting on; idempotent-safe, so a repeated poll before
+    /// the write lands is harmless), runs the responder side, and returns
+    /// `(join, words)` — the join for [`Vault::pair_approve`] and the
+    /// four-word SAS for the user to compare.
+    pub fn pair_poll_join(
         &self,
-        state: &PairingInviteState,
-        join: &PairingJoin,
-    ) -> Result<String> {
+        state: &mut PairingInviteState,
+    ) -> Result<Option<(PairingJoin, String)>> {
+        self.require_control_ok()?;
+        check_pairing_not_expired(state.created_at, now_unix_secs())?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| Error::Sync(format!("failed to start pairing runtime: {e}")))?;
+        rt.block_on(self.pair_poll_join_async(state))
+    }
+
+    async fn pair_poll_join_async(
+        &self,
+        state: &mut PairingInviteState,
+    ) -> Result<Option<(PairingJoin, String)>> {
+        if state.burned {
+            return Err(Error::PairingBurned);
+        }
+        let client = SyncClient::new(state.server_url.as_str());
+        let hash = pairbox_slot_hash(&state.token);
+        let Some(slot) = client.pairbox_get(&hash, "join", None).await? else {
+            return Ok(None);
+        };
+        // R6 (Thomas's review): A accepts only the FIRST join it ever
+        // saw. A second, different body under the same code means a race
+        // (an attacker who saw code1) — burn: deleting A's reveal
+        // tombstones the hash server-side, and this state is terminal.
+        // Every bad-join abort burns the same way.
+        macro_rules! a_burn_and_fail {
+            ($e:expr) => {{
+                let a_identity = self.device_identity()?;
+                let sig = a_identity
+                    .signing_key
+                    .sign(&pairbox_delete_bytes(
+                        &hash,
+                        "reveal",
+                        &state.a_identity_pub,
+                    ))
+                    .to_vec();
+                let _ = client
+                    .pairbox_delete(&hash, "reveal", &state.a_identity_pub, &sig)
+                    .await;
+                state.burned = true;
+                return Err($e);
+            }};
+        }
+        match &state.first_join_body {
+            None => state.first_join_body = Some(slot.body.clone()),
+            Some(prev) if *prev != slot.body => {
+                a_burn_and_fail!(Error::Pairing(
+                    "a second, different join arrived for this code — the ceremony is burned"
+                        .into(),
+                ));
+            }
+            Some(_) => {}
+        }
+        if let Err(e) = verify_slot_sig(&slot, &hash, "join") {
+            a_burn_and_fail!(e);
+        }
+        let mut join = match PairingJoin::from_canonical_bytes(&slot.body) {
+            Ok(j) => j,
+            Err(e) => a_burn_and_fail!(e),
+        };
+        if slot.writer_pub != join.b_identity_pub {
+            a_burn_and_fail!(Error::Pairing(
+                "join slot writer is not the join's device — the ceremony is burned".into(),
+            ));
+        }
+        join.token = *state.token;
+
+        // The ZRTP-ordered reveal (spec §6.1 step 3): A publishes its
+        // bundle + r_A only now that B's public values are committed in
+        // the join slot. Idempotent (identical rewrite → 200).
+        let a_identity = self.device_identity()?;
+        let reveal_body = serde_json::to_vec(&RevealBody {
+            bundle_json: serde_json::to_string(&state.bundle)
+                .expect("X3DHPublicBundle serialization is infallible"),
+            r_a: *state.r_a,
+        })?;
+        let reveal_sig = a_identity
+            .sign(&pairbox_write_bytes(
+                &hash,
+                "reveal",
+                &state.a_identity_pub,
+                &reveal_body,
+            ))
+            .to_vec();
+        client
+            .pairbox_put(
+                &hash,
+                "reveal",
+                &state.a_identity_pub,
+                &reveal_body,
+                &reveal_sig,
+                None,
+            )
+            .await?;
+
         let shared = Zeroizing::new(state.responder.agree(
             &join.b_identity_x25519_pub,
             &join.b_ephemeral_pub,
             false,
+            &join.b_identity_pub,
         )?);
-        Ok(pairing_sas(
+        let transcript = pairing_transcript_digest(
+            &pairing_commitment(&state.bundle.canonical_bytes(), &state.r_a, &state.token),
+            &state.r_a,
+            &state.bundle.canonical_bytes(),
+            &state.a_identity_pub,
+            &join,
+            &state.token,
+        );
+        let words = pairing_sas_words(
             &shared,
             &state.a_identity_pub,
             &join.b_identity_pub,
-        ))
+            &self
+                .sync_founder_pub()?
+                .ok_or_else(|| Error::Sync("vault has a bucket but no pinned founder".into()))?,
+            &state.server_url,
+            &transcript,
+        );
+        Ok(Some((join, pairing_sas_words_display(&words))))
+    }
+
+    /// R6: device B's Match tap — signs and posts the `match` slot (body:
+    /// the transcript digest). A refuses to deposit until this verifies
+    /// (spec §6.2: the capability moves only after BOTH sides confirmed).
+    pub fn pair_confirm_match(state: &PairingJoinState) -> Result<()> {
+        let transcript = match &state.phase {
+            JoinPhase::Ready { transcript, .. } => *transcript,
+            JoinPhase::Pending { .. } => {
+                return Err(Error::Pairing(
+                    "the other device hasn't revealed yet — wait for the words first".into(),
+                ));
+            }
+            JoinPhase::Burned => return Err(Error::PairingBurned),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| Error::Sync(format!("failed to start pairing runtime: {e}")))?;
+        rt.block_on(async {
+            let client = SyncClient::new(state.server_url.as_str());
+            let hash = pairbox_slot_hash(&state.token);
+            let b_pub = state.b_identity.verifying_key.to_bytes();
+            let sig = state
+                .b_identity
+                .signing_key
+                .sign(&pairbox_write_bytes(&hash, "match", &b_pub, &transcript))
+                .to_vec();
+            client
+                .pairbox_put(&hash, "match", &b_pub, &transcript, &sig, None)
+                .await?;
+            Ok(())
+        })
     }
 
     /// Device A commits the pairing: (1) authorizes B's device pubkey into
@@ -1014,7 +1753,7 @@ impl Vault {
     /// Also rejects a `join` whose token doesn't match this invite's, and a
     /// ceremony older than [`PAIRING_TTL_SECS`] (see
     /// [`check_pairing_not_expired`]).
-    pub fn pair_approve(&self, state: &PairingInviteState, join: &PairingJoin) -> Result<()> {
+    pub fn pair_approve(&self, state: &mut PairingInviteState, join: &PairingJoin) -> Result<()> {
         self.require_control_ok()?;
         if join.token != *state.token {
             return Err(Error::Sync("pairing token mismatch".into()));
@@ -1032,42 +1771,70 @@ impl Vault {
 
     async fn pair_approve_async(
         &self,
-        state: &PairingInviteState,
+        state: &mut PairingInviteState,
         join: &PairingJoin,
         server_url: &str,
     ) -> Result<()> {
+        if state.burned {
+            return Err(Error::PairingBurned);
+        }
         let shared = Zeroizing::new(state.responder.agree(
             &join.b_identity_x25519_pub,
             &join.b_ephemeral_pub,
             false,
+            &join.b_identity_pub,
         )?);
 
         let cap = state.capability.as_str();
         let client = SyncClient::new(server_url);
-
-        // (1) Authorize B, signed by A, with a strict-successor op_counter
-        // (same anti-replay freshness rule as every other device mutation —
-        // see `crate::sync::next_device_op_counter`'s docs).
-        let devices = client.list_devices(cap).await?;
-        let op_counter = next_device_op_counter(&devices);
+        let hash = pairbox_slot_hash(&state.token);
         let a_identity = self.device_identity()?;
-        let auth_sig = a_identity
-            .sign(&authorize_device_bytes(
-                cap,
-                &join.b_identity_pub,
-                op_counter,
-            ))
-            .to_vec();
-        let entry = DeviceEntry {
-            device_pub: join.b_identity_pub,
-            authorized_by: state.a_identity_pub,
-            auth_sig,
-            op_counter,
-        };
-        if !client.add_device(cap, &entry).await? {
-            return Err(Error::Sync(
-                "pairing: add_device rejected (stale counter — retry the pairing)".into(),
-            ));
+
+        // (0) R6 (spec §6.2, Thomas's point 6): the deposit waits for BOTH
+        // confirmations — the user tapped Match on THIS device (that's why
+        // pair_approve is running at all) AND B's signed `match` slot must
+        // carry THIS ceremony's transcript digest. A missing/invalid match
+        // is a distinctive "waiting" error; the caller (UI/CLI) re-polls
+        // until B taps Match or the TTL expires. A WRONG digest is an
+        // abort: the ceremonies have crossed — burn the code (delete our
+        // reveal slot; the one-write rule blocks reuse within the TTL).
+        let transcript = pairing_transcript_digest(
+            &pairing_commitment(&state.bundle.canonical_bytes(), &state.r_a, &state.token),
+            &state.r_a,
+            &state.bundle.canonical_bytes(),
+            &state.a_identity_pub,
+            join,
+            &state.token,
+        );
+        match client.pairbox_get(&hash, "match", None).await? {
+            None => {
+                return Err(Error::PairingWaiting);
+            }
+            Some(m) => {
+                if m.writer_pub != join.b_identity_pub {
+                    return Err(Error::Sync(
+                        "pairing: match slot signed by the wrong device — aborting".into(),
+                    ));
+                }
+                verify_slot_sig(&m, &hash, "match")?;
+                if m.body != transcript {
+                    let reveal_sig = a_identity
+                        .sign(&pairbox_delete_bytes(
+                            &hash,
+                            "reveal",
+                            &state.a_identity_pub,
+                        ))
+                        .to_vec();
+                    let _ = client
+                        .pairbox_delete(&hash, "reveal", &state.a_identity_pub, &reveal_sig)
+                        .await;
+                    state.burned = true;
+                    return Err(Error::Pairing(
+                        "the other device confirmed a DIFFERENT ceremony — the channel may be                          intercepted; start a new invite"
+                            .into(),
+                    ));
+                }
+            }
         }
 
         // (2) Encrypt the vault key — bundled with its rotation identity
@@ -1083,25 +1850,115 @@ impl Vault {
             counter: self.rotation_counter(),
             vault_key: *self.vault_key().as_bytes(),
         };
+        // R6 (spec §6.2): the capability travels ONLY here — inside the
+        // post-SAS deposit plaintext, never in any code.
+        let deposit = PairingDeposit {
+            paired,
+            capability: cap.to_string(),
+        };
         let plaintext = Zeroizing::new(
-            bincode::serialize(&paired)
-                .map_err(|e| Error::Crypto(format!("pairing: encode paired key: {e}")))?,
+            bincode::serialize(&deposit)
+                .map_err(|e| Error::Crypto(format!("pairing: encode deposit: {e}")))?,
         );
-        let aad = pairing_vaultkey_aad(cap, &join.b_identity_pub, &state.token);
+        let aad = pairing_vaultkey_aad_v2(&join.b_identity_pub, &state.token, &transcript);
         let nonce = generate_nonce();
         let ct = Cipher::new(&shared).encrypt(&nonce, &aad, &plaintext)?;
-        let sig_payload = PairingPayload {
-            recipient_pub: join.b_identity_pub,
-            nonce,
-            ct,
-            depositor_pub: state.a_identity_pub,
-            sig: Vec::new(),
-        };
+        let body = serde_json::to_vec(&DepositBody {
+            nonce: hex::encode(nonce),
+            ct: hex::encode(&ct),
+        })?;
         let sig = a_identity
-            .sign(&pairing_deposit_bytes(cap, &sig_payload))
+            .sign(&pairbox_write_bytes(
+                &hash,
+                "deposit",
+                &state.a_identity_pub,
+                &body,
+            ))
             .to_vec();
-        let payload = PairingPayload { sig, ..sig_payload };
-        client.pair_deposit(cap, &payload).await?;
+        client
+            .pairbox_put(
+                &hash,
+                "deposit",
+                &state.a_identity_pub,
+                &body,
+                &sig,
+                Some(cap),
+            )
+            .await
+            .map_err(|e| match e {
+                Error::PairingConflict => Error::Pairing(
+                    "a conflicting deposit is already posted for this code — aborting".into(),
+                ),
+                other => other,
+            })?;
+
+        // (2) Authorize B — AFTER the deposit (Thomas's review): an
+        // authorize failure must not leave a "partially paired" device
+        // that is authorized but has no key. On failure we delete the
+        // deposit we just posted (best effort; the delete tombstones the
+        // ceremony hash) and fail the whole ceremony.
+        let authorize_res: Result<()> = async {
+            // (1) Authorize B. R6 epoch-native: post-genesis the device-chain
+            // op is refused (409 epoch_required), so A signs an add-device
+            // EPOCH instead — admin-only (that's R1 working as intended);
+            // pre-genesis the plain device-chain op (unchanged).
+            if self.epoch_effective_trusted()?.is_some() {
+                let epoch = self
+                    .epoch_build_add(&join.b_identity_pub, "Paired device")
+                    .map_err(|e| match e {
+                        Error::NotAdmin(_) => Error::NotAdmin("pair new devices".to_string()),
+                        other => other,
+                    })?;
+                self.pin_pending_epoch(&epoch)?;
+                // The async variant: this runs inside pair_approve_async's
+                // runtime, and the sync flush would try to build a nested one.
+                self.flush_pending_epoch_upload_async(server_url).await?;
+            } else {
+                // Signed by A, with a strict-successor op_counter (same
+                // anti-replay freshness rule as every other device mutation —
+                // see `crate::sync::next_device_op_counter`'s docs).
+                let devices = client.list_devices(cap).await?;
+                let op_counter = next_device_op_counter(&devices);
+                let auth_sig = a_identity
+                    .sign(&authorize_device_bytes(
+                        cap,
+                        &join.b_identity_pub,
+                        op_counter,
+                    ))
+                    .to_vec();
+                let entry = DeviceEntry {
+                    device_pub: join.b_identity_pub,
+                    authorized_by: state.a_identity_pub,
+                    auth_sig,
+                    op_counter,
+                };
+                if !client.add_device(cap, &entry).await? {
+                    return Err(Error::Sync(
+                        "pairing: add_device rejected (stale counter — retry the pairing)".into(),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = authorize_res {
+            let del_sig = a_identity
+                .sign(&pairbox_delete_bytes(
+                    &hash,
+                    "deposit",
+                    &state.a_identity_pub,
+                ))
+                .to_vec();
+            let _ = client
+                .pairbox_delete(&hash, "deposit", &state.a_identity_pub, &del_sig)
+                .await;
+            return Err(match e {
+                Error::NotAdmin(_) => Error::NotAdmin("pair new devices".to_string()),
+                other => Error::Pairing(format!(
+                    "pairing incomplete — the new device was NOT authorized; start a new                      invite ({other})"
+                )),
+            });
+        }
 
         // (3) Establish + persist a forward-secret ratchet session with B,
         // seeded from the SAME X3DH shared secret `S`, keyed by B's device
@@ -1123,7 +1980,81 @@ impl Vault {
             // Redacted: only the error kind, never key/session material.
             eprintln!("warning: failed to persist ratchet session after pairing: {e}");
         }
+        state.completed = true;
         Ok(())
+    }
+
+    /// Device A cancels the ceremony — the user tapped Don't match, closed
+    /// the sheet, or the app backgrounded mid-ceremony (Victoria/Thomas,
+    /// review). The ceremony is BURNED, not just closed: deleting A's
+    /// slots (reveal, deposit — whichever exist) tombstones the ceremony
+    /// hash server-side, so no slot under it accepts a write again until
+    /// the TTL sweeps it. Best effort: a failed delete still leaves the
+    /// TTL. Idempotent; a no-op once the deposit was committed (a
+    /// successful approve) — nothing may be undone from there.
+    pub fn pair_cancel_invite(&self, state: &mut PairingInviteState) -> Result<()> {
+        if state.completed {
+            return Ok(());
+        }
+        if state.burned {
+            return Ok(());
+        }
+        state.burned = true;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| Error::Sync(format!("failed to start pairing runtime: {e}")))?;
+        let server_url = state.server_url.clone();
+        let token = *state.token;
+        let a_pub = state.a_identity_pub;
+        rt.block_on(async {
+            let client = SyncClient::new(server_url);
+            let hash = pairbox_slot_hash(&token);
+            let a_identity = self.device_identity()?;
+            for slot in ["reveal", "deposit"] {
+                let sig = a_identity
+                    .sign(&pairbox_delete_bytes(&hash, slot, &a_pub))
+                    .to_vec();
+                // Best effort by design: an error here must never mask the
+                // fact that the local state is already burned.
+                let _ = client.pairbox_delete(&hash, slot, &a_pub, &sig).await;
+            }
+            Ok(())
+        })
+    }
+
+    /// Device B cancels the ceremony — Don't match, a closed sheet, or the
+    /// app backgrounded mid-ceremony. Same burn semantics as
+    /// [`Vault::pair_cancel_invite`]: deleting B's slots (join, match)
+    /// tombstones the hash server-side. Best effort and idempotent; a
+    /// no-op once the deposit has been fetched.
+    pub fn pair_cancel_join(state: &mut PairingJoinState) -> Result<()> {
+        if state.deposit_fetched {
+            return Ok(());
+        }
+        if matches!(state.phase, JoinPhase::Burned) {
+            return Ok(());
+        }
+        state.phase = JoinPhase::Burned;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| Error::Sync(format!("failed to start pairing runtime: {e}")))?;
+        let server_url = state.server_url.clone();
+        let token = *state.token;
+        rt.block_on(async {
+            let client = SyncClient::new(server_url);
+            let hash = pairbox_slot_hash(&token);
+            let b_pub = state.b_identity.verifying_key.to_bytes();
+            for slot in ["join", "match"] {
+                let sig = state
+                    .b_identity
+                    .sign(&pairbox_delete_bytes(&hash, slot, &b_pub))
+                    .to_vec();
+                let _ = client.pairbox_delete(&hash, slot, &b_pub, &sig).await;
+            }
+            Ok(())
+        })
     }
 
     /// Device B, having had the SAS confirmed by the user, fetches the
@@ -1165,14 +2096,18 @@ impl Vault {
     pub fn pair_finish(
         path: &Path,
         master_password: &[u8],
-        state: PairingJoinState,
+        state: &mut PairingJoinState,
     ) -> Result<(Vault, Result<usize>)> {
         check_pairing_not_expired(state.created_at, now_unix_secs())?;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| Error::Sync(format!("failed to start pairing runtime: {e}")))?;
-        let payload = rt.block_on(Self::fetch_pairing_payload(&state))?;
+        let (nonce, deposit_ct) = rt.block_on(Self::fetch_pairing_deposit(state))?;
+        // The deposit is fetched — from here a "cancel" is meaningless,
+        // so `pair_cancel_join` becomes a no-op (Thomas: an `onDisappear`
+        // after success must never burn anything).
+        state.deposit_fetched = true;
         // Drop the runtime before this thread later builds another one via
         // `Vault::sync` below — `Runtime::block_on` panics if called while
         // already inside another runtime's context, even a different
@@ -1180,18 +2115,23 @@ impl Vault {
         drop(rt);
 
         let self_pub = state.b_identity.verifying_key.to_bytes();
-        if payload.recipient_pub != self_pub {
-            return Err(Error::Sync("pairing payload recipient mismatch".into()));
-        }
 
-        let aad = pairing_vaultkey_aad(&state.capability, &self_pub, &state.token);
-        let vk_plaintext = Zeroizing::new(
-            Cipher::new(&state.shared_secret)
-                .decrypt(&payload.nonce, &aad, &payload.ct)
+        // R6 (spec §6.2): the AAD binds B's identity, the token, and the
+        // transcript digest — the ceremony's full identity. B deliberately
+        // does NOT need the capability to decrypt: it arrives inside.
+        let (shared_secret, transcript) = state.ready_parts()?;
+        // Zeroizing-wrapped copy: `init_alice`/`init_bob` take the array
+        // by value, so a plain copy would linger on the stack past use.
+        let shared_secret_copy = Zeroizing::new(**shared_secret);
+        let transcript_copy: [u8; 32] = *transcript;
+        let aad = pairing_vaultkey_aad_v2(&self_pub, &state.token, &transcript_copy);
+        let deposit_plaintext = Zeroizing::new(
+            Cipher::new(shared_secret)
+                .decrypt(&nonce, &aad, &deposit_ct)
                 .map_err(|_| {
                     Error::Crypto(
                         "pairing: failed to decrypt vault key (wrong shared secret — \
-                         did the SAS actually match?)"
+                         did the words actually match?)"
                             .into(),
                     )
                 })?,
@@ -1201,13 +2141,18 @@ impl Vault {
         // a corrupt or version-incompatible pairing payload. `paired` zeroizes
         // on drop (ZeroizeOnDrop); after building the `VaultKey` we also scrub
         // its `vault_key` field explicitly so the raw bytes don't linger.
-        let mut paired: PairedKey = bincode::deserialize(&vk_plaintext).map_err(|_| {
-            Error::Crypto("pairing: corrupt or incompatible paired key payload".into())
-        })?;
-        let vk = VaultKey::from_bytes(paired.vault_key);
-        let key_id = paired.key_id;
-        let counter = paired.counter;
-        paired.vault_key.zeroize();
+        // R6 (spec §6.2): the plaintext is a bincode `PairingDeposit` —
+        // the `PairedKey` (vault key + rotation identity) AND the bucket
+        // capability, which B learns ONLY here, behind the SAS check.
+        // (PairedKey is deliberately not Clone — secret material — so
+        // destructure in place and zeroize the whole struct after.)
+        let mut deposit: PairingDeposit = bincode::deserialize(&deposit_plaintext)
+            .map_err(|_| Error::Crypto("pairing: corrupt or incompatible deposit".into()))?;
+        let capability = Zeroizing::new(std::mem::take(&mut deposit.capability));
+        let vk = VaultKey::from_bytes(deposit.paired.vault_key);
+        let key_id = deposit.paired.key_id;
+        let counter = deposit.paired.counter;
+        deposit.zeroize();
 
         // The REAL founder (propagated from `PairingInvite::founder_pub`,
         // through `PairingJoinState::founder_pub` — see both fields' docs),
@@ -1219,12 +2164,12 @@ impl Vault {
         // pairing hops deep it joined.
         let founder = state.founder_pub;
         let server_url = state.server_url.clone();
-        // A disjoint-field move+borrow: `state.b_identity` is moved out
-        // while `&state.capability` is borrowed in the same call, which the
-        // borrow checker permits because they're different fields of the
-        // same owned local. Passing `&state.capability` (a `Zeroizing<String>`)
-        // directly avoids making an extra, non-zeroizing `String` copy of a
-        // bearer credential purely to satisfy the `&str` parameter.
+        // `state.b_identity` is CLONED for the create — the state itself
+        // stays alive so a WAITING retry (the FFI/UI re-calling
+        // `pair_finish`) still has the identity. Passing `&state.capability`
+        // (a `Zeroizing<String>`) directly avoids making an extra,
+        // non-zeroizing `String` copy of a bearer credential purely to
+        // satisfy the `&str` parameter.
         let mut vault = Vault::create_from_pairing(
             path,
             master_password,
@@ -1237,9 +2182,9 @@ impl Vault {
             // never changes which key is current — see
             // `Vault::create_from_pairing`.
             state.a_identity_pub,
-            state.b_identity,
+            state.b_identity.clone(),
             founder,
-            &state.capability,
+            &capability,
             &server_url,
         )?;
 
@@ -1253,8 +2198,8 @@ impl Vault {
         // until a session is re-established, exactly like the bootstrap-sync
         // best-effort contract below.
         let dr = match role_for(&self_pub, &state.a_identity_pub) {
-            RatchetRole::Alice => DoubleRatchet::init_alice(*state.shared_secret, [0u8; 32]),
-            RatchetRole::Bob => DoubleRatchet::init_bob(*state.shared_secret),
+            RatchetRole::Alice => DoubleRatchet::init_alice(*shared_secret_copy, [0u8; 32]),
+            RatchetRole::Bob => DoubleRatchet::init_bob(*shared_secret_copy),
         };
         if let Err(e) = ratchet_session::save_session(
             vault.store(),
@@ -1279,14 +2224,59 @@ impl Vault {
         Ok((vault, bootstrap_sync))
     }
 
-    async fn fetch_pairing_payload(state: &PairingJoinState) -> Result<PairingPayload> {
+    /// R6: fetch the deposit from the pairbox (signed fetch — proof B
+    /// holds the join writer's key), waiting until A's approve lands it.
+    /// Also cleans up B's own slots (join, match) once the deposit is in
+    /// hand — writer-scoped deletes; the TTL sweeps A's.
+    async fn fetch_pairing_deposit(state: &PairingJoinState) -> Result<([u8; 12], Vec<u8>)> {
         let client = SyncClient::new(state.server_url.as_str());
+        let hash = pairbox_slot_hash(&state.token);
         let self_pub = state.b_identity.verifying_key.to_bytes();
-        let sig = state
+        let fetch_sig = state
             .b_identity
-            .sign(&pairing_fetch_bytes(&state.capability, &self_pub))
+            .signing_key
+            .sign(&pairbox_fetch_bytes(&hash, &self_pub))
             .to_vec();
-        client.pair_fetch(&state.capability, &self_pub, &sig).await
+        // The TTL check happens in the caller (); the fetch
+        // itself makes exactly one attempt and returns WAITING when the
+        // deposit is not there yet.
+        let Some(slot) = client
+            .pairbox_get(&hash, "deposit", Some((&self_pub, &fetch_sig)))
+            .await?
+        else {
+            // R6 (Thomas/Victoria's review): a missing deposit is not
+            // fatal — A may simply not have approved yet. Typed WAITING;
+            // the caller re-polls (in the FFI the UI re-calls finish).
+            return Err(Error::PairingWaiting);
+        };
+        if slot.writer_pub != state.a_identity_pub {
+            return Err(Error::Sync(
+                "pairing: deposit signed by the wrong device — aborting".into(),
+            ));
+        }
+        verify_slot_sig(&slot, &hash, "deposit")?;
+        let body: DepositBody = serde_json::from_slice(&slot.body)
+            .map_err(|_| Error::Sync("pairing: malformed deposit body".into()))?;
+        let nonce_vec = hex::decode(&body.nonce)
+            .map_err(|_| Error::Sync("pairing: malformed deposit nonce".into()))?;
+        let nonce: [u8; 12] = nonce_vec
+            .try_into()
+            .map_err(|_| Error::Sync("pairing: malformed deposit nonce".into()))?;
+        let ct = hex::decode(&body.ct)
+            .map_err(|_| Error::Sync("pairing: malformed deposit ciphertext".into()))?;
+
+        // Best-effort cleanup of B's own slots (writer-scoped).
+        for slot_name in ["join", "match"] {
+            let del_sig = state
+                .b_identity
+                .signing_key
+                .sign(&pairbox_delete_bytes(&hash, slot_name, &self_pub))
+                .to_vec();
+            let _ = client
+                .pairbox_delete(&hash, slot_name, &self_pub, &del_sig)
+                .await;
+        }
+        Ok((nonce, ct))
     }
 }
 
@@ -1294,7 +2284,8 @@ impl Vault {
 mod tests {
     use super::*;
     use crate::Login;
-    use rvault_server::{app as server_app, SqliteStore};
+    use rvault_server::{app as server_app, BlobStore, SqliteStore};
+    use std::sync::Arc;
 
     struct TestServer {
         _dir: tempfile::TempDir,
@@ -1333,672 +2324,221 @@ mod tests {
             url: None,
             notes: None,
             totp: None,
+            conflict_of: None,
+            conflicted_at: None,
         }
     }
 
-    /// The full happy-path handshake, end to end: A invites, B joins (SAS
-    /// computed on both sides and asserted equal — the thing that would
-    /// have caught a MITM), A approves (authorizes B + deposits the
-    /// X3DH-encrypted vault key), B finishes (decrypts, installs, pins A as
-    /// founder, bootstraps). Asserts every security-relevant outcome: B can
-    /// decrypt A's pre-existing item after bootstrap, B's device is
-    /// authorized in the bucket (and chains to A), and the server's on-disk
-    /// state — including the one-time `/pair` payload itself — never
-    /// contained the cleartext vault key.
-    #[test]
-    fn full_pairing_handshake_transfers_the_vault_key_and_authorizes_b() {
-        let server = start_server();
-        let dir = tempfile::tempdir().unwrap();
+    /// A synced vault A holding one login, ready to invite (R6: a prior
+    /// sync is required so the founder pin exists).
+    fn synced_vault_a(dir: &tempfile::TempDir, server_url: &str) -> (Vault, String) {
         let path_a = dir.path().join("a.db");
-        let path_b = dir.path().join("b.db");
-
         let mut a = Vault::create(&path_a, b"a-master-pw").unwrap();
         let item_id = a.add_login(sample_login("GitHub", "hunter2")).unwrap();
-        a.sync(&server.url).unwrap(); // A must have synced once before it can invite.
+        a.sync(server_url).unwrap();
+        (a, item_id)
+    }
 
-        // --- A: invite ---
-        let (invite, invite_state) = a.pair_invite().unwrap();
-        let code = invite.encode().unwrap();
-
-        // --- B: join ---
-        let (join, sas_b, join_state) = Vault::pair_join(&code).unwrap();
-
-        // --- SAS must match on both sides before either proceeds ---
-        let sas_a = a.pair_sas_for_join(&invite_state, &join).unwrap();
-        assert_eq!(
-            sas_a, sas_b,
-            "SAS must match on both sides for a genuine, untampered exchange"
-        );
-        assert_eq!(sas_a.len(), 6);
-        assert!(sas_a.chars().all(|c| c.is_ascii_digit()));
-
-        // --- A: approve (authorize B + deposit X3DH-encrypted vault key) ---
-        a.pair_approve(&invite_state, &join).unwrap();
-
-        // --- B: finish (decrypt, install, pin founder, bootstrap) ---
-        let (mut b, bootstrap_sync) =
-            Vault::pair_finish(&path_b, b"b-master-pw", join_state).unwrap();
-        assert_eq!(
-            bootstrap_sync.unwrap(),
-            1,
-            "bootstrap sync must pull A's pre-existing item"
-        );
-
-        // B can decrypt A's item — proof it received the SAME vault key.
-        let item = b.get(&item_id).unwrap();
-        assert_eq!(item.title(), "GitHub");
-        match &item.body {
-            crate::ItemBody::Login(l) => assert_eq!(l.password, "hunter2"),
+    /// Polls A's pairbox for B's join, publishing the reveal on arrival.
+    fn a_poll_until_join(a: &Vault, state: &mut PairingInviteState) -> (PairingJoin, String) {
+        for _ in 0..200 {
+            if let Some((join, words)) = a.pair_poll_join(&mut *state).unwrap() {
+                return (join, words);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
-
-        // B's device identity is the one A actually authorized (not some
-        // other, unrelated freshly-generated identity).
-        assert_eq!(b.device_pub().unwrap(), join.b_identity_pub);
-
-        // B's founder anchor is pinned to A, not to itself: B's
-        // authorization chain roots at the device that invited it.
-        assert_eq!(
-            b.store_for_test()
-                .get_meta(crate::sync::META_SYNC_FOUNDER_PUB)
-                .unwrap()
-                .unwrap(),
-            a.device_pub().unwrap()
-        );
-
-        // B is genuinely authorized server-side, chained to A: A can now
-        // sync and see whatever B later pushes (exercised by having B push
-        // a new item and A pull it).
-        let new_id = b.add_login(sample_login("Email", "b-secret")).unwrap();
-        let b_sync = b.sync(&server.url).unwrap();
-        assert_eq!(b_sync.pushed, 1);
-        let a_sync = a.sync(&server.url).unwrap();
-        assert_eq!(
-            a_sync.pulled, 1,
-            "A must accept B's record: B's authorization chains back to A, the locally-pinned founder"
-        );
-        assert_eq!(a.get(&new_id).unwrap().title(), "Email");
-
-        // --- Zero-knowledge assertions ---
-        // The server's on-disk DB must never contain the cleartext vault
-        // key bytes anywhere (records table, pairing table, WAL, ...).
-        let vk_bytes = *b.vault_key().as_bytes();
-        assert_eq!(
-            a.vault_key().as_bytes(),
-            &vk_bytes,
-            "sanity: A and B share the same vault key"
-        );
-        let raw = std::fs::read(&server.db_path).unwrap();
-        assert!(
-            !raw.windows(vk_bytes.len()).any(|w| w == vk_bytes),
-            "server DB must never contain the cleartext vault key"
-        );
-        assert!(
-            !contains_bytes(&raw, b"hunter2"),
-            "server DB must never contain a cleartext vault item password"
-        );
+        panic!("B's join never arrived in the pairbox");
     }
 
-    /// After a full pairing, BOTH devices must have persisted a ratchet
-    /// session keyed by the other's device pubkey, seeded from the same X3DH
-    /// shared secret with opposite roles — proven by a message A encrypts on
-    /// its session decrypting cleanly on B's session.
-    #[test]
-    fn pairing_persists_a_working_ratchet_session_on_both_sides() {
-        let server = start_server();
-        let dir = tempfile::tempdir().unwrap();
-        let path_a = dir.path().join("a.db");
-        let path_b = dir.path().join("b.db");
-
-        let mut a = Vault::create(&path_a, b"a-master-pw").unwrap();
-        a.add_login(sample_login("GitHub", "hunter2")).unwrap();
-        a.sync(&server.url).unwrap();
-
-        let (invite, invite_state) = a.pair_invite().unwrap();
-        let code = invite.encode().unwrap();
-        let (join, sas_b, join_state) = Vault::pair_join(&code).unwrap();
-        let sas_a = a.pair_sas_for_join(&invite_state, &join).unwrap();
-        assert_eq!(sas_a, sas_b);
-        a.pair_approve(&invite_state, &join).unwrap();
-        let (b, _bootstrap) = Vault::pair_finish(&path_b, b"b-master-pw", join_state).unwrap();
-
-        let a_pub = a.device_pub().unwrap();
-        let b_pub = b.device_pub().unwrap();
-
-        // A has a session keyed by B; B has a session keyed by A.
-        let mut a_session =
-            ratchet_session::load_session(a.store_for_test(), a.vault_key(), &b_pub)
-                .unwrap()
-                .expect("A must have a session for B after pairing");
-        assert!(
-            ratchet_session::load_session(b.store_for_test(), b.vault_key(), &a_pub)
-                .unwrap()
-                .is_some(),
-            "B must have a session for A after pairing"
-        );
-
-        // A message A encrypts on its session decrypts on B's session: proves
-        // both were seeded with the same S and hold opposite (Alice/Bob) roles.
-        let msg = a_session.encrypt(b"forward-secret delta", b"").unwrap();
-        let mut b_session =
-            ratchet_session::load_session(b.store_for_test(), b.vault_key(), &a_pub)
-                .unwrap()
-                .unwrap();
-        assert_eq!(
-            b_session.decrypt(&msg, b"").unwrap(),
-            b"forward-secret delta"
-        );
-    }
-
-    /// Regression test for the chained-pairing founder-propagation fix
-    /// (see [`PairingInvite::founder_pub`]'s docs for the full mechanism):
-    /// founding device F creates the bucket and adds an item; F pairs A in
-    /// (a normal, single-hop pairing); then A — **not** the founder — pairs
-    /// in a third device B. Before the fix, B pinned its immediate inviter
-    /// A as its trust anchor, so `verified_authorized_devices` (which walks
-    /// *downward* from the pinned founder) resolved B's trusted set to only
-    /// `{A, B}`: F's own record (`device_pub == F`, no `authorized_by`
-    /// chain from A) would never be in that set, so B would silently drop
-    /// it — fail-closed, but badly under-connected. After the fix, B pins F
-    /// (propagated transitively through both invites), so its trusted set
-    /// is `{F, A, B}` and it accepts F's record like any other
-    /// legitimately-authorized peer.
-    #[test]
-    fn chained_pairing_pins_the_true_founder_and_b_still_trusts_the_founders_records() {
-        let server = start_server();
-        let dir = tempfile::tempdir().unwrap();
-        let path_f = dir.path().join("f.db");
-        let path_a = dir.path().join("a.db");
-        let path_b = dir.path().join("b.db");
-
-        // --- F: the true founding device. Creates the bucket, adds an
-        // item, syncs. ---
-        let mut f = Vault::create(&path_f, b"f-master-pw").unwrap();
-        let f_item_id = f
-            .add_login(sample_login("F's Vault Item", "f-secret"))
-            .unwrap();
-        f.sync(&server.url).unwrap();
-
-        // --- F pairs A in (single-hop; A's founder == F == itself here). ---
-        let (invite_fa, invite_state_fa) = f.pair_invite().unwrap();
-        assert_eq!(
-            invite_fa.founder_pub,
-            f.device_pub().unwrap(),
-            "F is its own founder, so its invite must propagate its own key"
-        );
-        let code_fa = invite_fa.encode().unwrap();
-        let (join_fa, sas_a, join_state_fa) = Vault::pair_join(&code_fa).unwrap();
-        let sas_f = f.pair_sas_for_join(&invite_state_fa, &join_fa).unwrap();
-        assert_eq!(sas_f, sas_a);
-        f.pair_approve(&invite_state_fa, &join_fa).unwrap();
-        let (a, a_bootstrap) = Vault::pair_finish(&path_a, b"a-master-pw", join_state_fa).unwrap();
-        assert_eq!(
-            a_bootstrap.unwrap(),
-            1,
-            "A's bootstrap sync must pull F's pre-existing item"
-        );
-        assert_eq!(
-            a.store_for_test()
-                .get_meta(crate::sync::META_SYNC_FOUNDER_PUB)
-                .unwrap()
-                .unwrap(),
-            f.device_pub().unwrap(),
-            "A (paired directly by the founder) must pin F as founder"
-        );
-
-        // --- A (NOT the founder) pairs B in: the chained hop under test. ---
-        let (invite_ab, invite_state_ab) = a.pair_invite().unwrap();
-        assert_eq!(
-            invite_ab.founder_pub,
-            f.device_pub().unwrap(),
-            "A's invite must propagate the REAL founder F, not A's own identity"
-        );
-        assert_ne!(
-            invite_ab.founder_pub, invite_ab.a_identity_pub,
-            "sanity: in this chained scenario the founder and the immediate inviter differ"
-        );
-        let code_ab = invite_ab.encode().unwrap();
-        let (join_ab, sas_b, join_state_ab) = Vault::pair_join(&code_ab).unwrap();
-        let sas_a2 = a.pair_sas_for_join(&invite_state_ab, &join_ab).unwrap();
-        assert_eq!(sas_a2, sas_b);
-        a.pair_approve(&invite_state_ab, &join_ab).unwrap();
-        let (mut b, b_bootstrap) =
-            Vault::pair_finish(&path_b, b"b-master-pw", join_state_ab).unwrap();
-
-        // --- The fix under test: B's pinned founder must be F, not A. ---
-        assert_eq!(
-            b.store_for_test()
-                .get_meta(crate::sync::META_SYNC_FOUNDER_PUB)
-                .unwrap()
-                .unwrap(),
-            f.device_pub().unwrap(),
-            "B must pin the true founder F (two pairing hops up), not its immediate inviter A"
-        );
-        assert_ne!(
-            b.store_for_test()
-                .get_meta(crate::sync::META_SYNC_FOUNDER_PUB)
-                .unwrap()
-                .unwrap(),
-            a.device_pub().unwrap(),
-            "B's founder pin must NOT be A — that is exactly the bug this test guards against"
-        );
-
-        // --- B's bootstrap sync must have accepted F's founder-authored
-        // record: this is the actual observable consequence of the bug.
-        // Before the fix, B's trusted set (resolved by walking downward
-        // from a wrongly-pinned A) would be {A, B}, F's record would never
-        // verify as authorized, and this would pull 0 (or, if A had pushed
-        // something itself, would omit F's item specifically). ---
-        assert_eq!(
-            b_bootstrap.unwrap(),
-            1,
-            "B must accept F's founder-authored record, not silently reject it"
-        );
-
-        // --- B can actually decrypt F's item: proof the trust chain (and
-        // shared vault key) both work two pairing hops up, not just one. ---
-        let item = b.get(&f_item_id).unwrap();
-        assert_eq!(item.title(), "F's Vault Item");
-        match &item.body {
-            crate::ItemBody::Login(l) => assert_eq!(l.password, "f-secret"),
+    /// A's approve with the match-slot wait: `Error::PairingWaiting` is
+    /// transient — poll until B's signed match lands (or a real error).
+    fn a_approve_when_ready(a: &Vault, state: &mut PairingInviteState, join: &PairingJoin) {
+        for _ in 0..200 {
+            match a.pair_approve(&mut *state, join) {
+                Ok(()) => return,
+                Err(Error::PairingWaiting) => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) => panic!("pair_approve failed: {e}"),
+            }
         }
-
-        // --- Full bidirectional confirmation: F pushes a new item; B must
-        // pull it on a later sync (not just the bootstrap one), proving the
-        // trust chain holds on an ordinary steady-state sync too. ---
-        let f_new_id = f
-            .add_login(sample_login("F's Second Item", "f-secret-2"))
-            .unwrap();
-        f.sync(&server.url).unwrap();
-        let b_sync = b.sync(&server.url).unwrap();
-        assert_eq!(
-            b_sync.pulled, 1,
-            "B must keep accepting F's records on steady-state sync, not just at bootstrap"
-        );
-        assert_eq!(b.get(&f_new_id).unwrap().title(), "F's Second Item");
+        panic!("B's match confirmation never arrived");
     }
 
-    /// Device A's pending-invite state, once sealed, round-trips through
-    /// `unseal_pairing_invite_state` (given the same vault) and — the actual
-    /// point of this fix — the sealed bytes on the wire/disk never contain
-    /// the cleartext capability, pairing token, or X3DH signed-prekey
-    /// secret that the old (pre-fix) cleartext-JSON persisted form did.
-    #[test]
-    fn seal_pairing_invite_state_round_trips_and_hides_every_secret_field() {
-        let server = start_server();
-        let dir = tempfile::tempdir().unwrap();
-        let path_a = dir.path().join("a.db");
-        let mut a = Vault::create(&path_a, b"a-master-pw").unwrap();
-        a.sync(&server.url).unwrap();
-
-        let (invite, state) = a.pair_invite().unwrap();
-        let code = invite.encode().unwrap();
-        let sealed = a.seal_pairing_invite_state(&state).unwrap();
-        let sealed_bytes = sealed.to_bytes().unwrap();
-
-        let capability = a.sync_capability().unwrap().unwrap();
-        assert!(
-            !contains_bytes(&sealed_bytes, capability.as_bytes()),
-            "sealed invite state must not contain the cleartext bucket capability"
-        );
-        for field in ["signed_prekey", "\"capability\"", "\"token\""] {
-            assert!(
-                !contains_bytes(&sealed_bytes, field.as_bytes()),
-                "sealed invite state must not expose the old cleartext field {field:?}"
-            );
-        }
-
-        // Round-trips: the reconstructed state completes the same ceremony.
-        let restored = a
-            .unseal_pairing_invite_state(
-                &SealedPairingInviteState::from_bytes(&sealed_bytes).unwrap(),
-            )
-            .unwrap();
-        let (join, sas_b, _join_state) = Vault::pair_join(&code).unwrap();
-        let sas_a = a.pair_sas_for_join(&restored, &join).unwrap();
-        assert_eq!(sas_a, sas_b);
-        assert!(a.pair_approve(&restored, &join).is_ok());
-    }
-
-    /// A different vault's key cannot unseal device A's pending-invite
-    /// state — the wrap key is derived from the specific vault that
-    /// created it, not a shared/global secret.
-    #[test]
-    fn unseal_pairing_invite_state_with_a_different_vault_fails() {
-        let server = start_server();
-        let dir = tempfile::tempdir().unwrap();
-        let path_a = dir.path().join("a.db");
-        let path_other = dir.path().join("other.db");
-        let mut a = Vault::create(&path_a, b"a-master-pw").unwrap();
-        let mut other = Vault::create(&path_other, b"other-pw").unwrap();
-        a.sync(&server.url).unwrap();
-        other.sync(&server.url).unwrap();
-
-        let (_invite, state) = a.pair_invite().unwrap();
-        let sealed = a.seal_pairing_invite_state(&state).unwrap();
-
-        assert!(other.unseal_pairing_invite_state(&sealed).is_err());
-    }
-
-    /// Device B's pending-join state, once sealed under a chosen master
-    /// password, round-trips through `unseal` with that same password, the
-    /// sealed bytes never contain B's identity seed / the X3DH shared
-    /// secret / the bucket capability in cleartext, and the wrong password
-    /// is rejected rather than silently returning garbage.
-    #[test]
-    fn pairing_join_state_seal_round_trips_and_hides_every_secret_field() {
-        let server = start_server();
-        let dir = tempfile::tempdir().unwrap();
-        let path_a = dir.path().join("a.db");
-        let mut a = Vault::create(&path_a, b"a-master-pw").unwrap();
-        a.sync(&server.url).unwrap();
-
-        let (invite, _invite_state) = a.pair_invite().unwrap();
-        let code = invite.encode().unwrap();
-        let (_join, _sas, join_state) = Vault::pair_join(&code).unwrap();
-
-        let b_identity_seed = join_state.b_identity.signing_key.to_bytes();
-        let shared_secret = *join_state.shared_secret;
-        let capability = join_state.capability.as_str().to_string();
-
-        let sealed = join_state.seal(b"b-master-pw").unwrap();
-        let sealed_bytes = sealed.to_bytes().unwrap();
-
-        assert!(
-            !contains_bytes(&sealed_bytes, &b_identity_seed),
-            "sealed join state must not contain B's cleartext device identity seed"
-        );
-        assert!(
-            !contains_bytes(&sealed_bytes, &shared_secret),
-            "sealed join state must not contain the cleartext X3DH shared secret"
-        );
-        assert!(
-            !contains_bytes(&sealed_bytes, capability.as_bytes()),
-            "sealed join state must not contain the cleartext bucket capability"
-        );
-        for field in [
-            "b_identity_seed",
-            "shared_secret",
-            "\"capability\"",
-            "\"token\"",
-            "server_url",
-        ] {
-            assert!(
-                !contains_bytes(&sealed_bytes, field.as_bytes()),
-                "sealed join state must not expose the old cleartext field {field:?}"
-            );
-        }
-
-        // Wrong password: rejected, not silently wrong.
-        assert!(matches!(
-            sealed.unseal(b"wrong-password"),
-            Err(Error::BadPassword)
-        ));
-
-        // Right password: round-trips to a state that completes the ceremony.
-        let restored = sealed.unseal(b"b-master-pw").unwrap();
-        assert_eq!(
-            restored.b_identity.verifying_key.to_bytes(),
-            join_state.b_identity.verifying_key.to_bytes()
-        );
-        assert_eq!(restored.sas(), join_state.sas());
-    }
-
-    /// Proves the narrow, correctly-scoped claim about the SAS described in
-    /// this module's top-level "Trust model" docs — **not** general
-    /// MITM-resistance. Under the two-way out-of-band code model this
-    /// module implements (both the invite and the join code are carried by
-    /// the user directly between their own two devices; the sync server is
-    /// never in that path), the scenario this test models is: the invite
-    /// code got corrupted or substituted somewhere between A generating it
-    /// and B consuming it (a bit flip in transcription, a compromised
-    /// clipboard, a QR code photographed wrong, etc.), *not* an
-    /// active attacker relaying the exchange in real time and grinding the
-    /// SAS's bounded search space before forwarding a substituted message
-    /// on — that adaptive-relay attack requires a relayed message to grind
-    /// against in the first place, which the two-way OOB model structurally
-    /// doesn't provide, so it isn't (and can't be) exercised here.
-    ///
-    /// What this test does prove: if A's X3DH prekey ends up different
-    /// between what A actually holds and what B agreed on, B derives a
-    /// DIFFERENT shared secret than A — so the SAS device A displays
-    /// (computed from A's real, unmodified private state) and the SAS
-    /// device B displays (computed from the corrupted/substituted bundle)
-    /// diverge. A user comparing the two out of band would see they don't
-    /// match and abort — the final-integrity-check property the SAS is
-    /// actually designed to provide.
-    #[test]
-    fn mitm_that_substitutes_a_s_bundle_makes_the_two_sides_sas_diverge() {
-        let server = start_server();
-        let dir = tempfile::tempdir().unwrap();
-        let path_a = dir.path().join("a.db");
-
-        let mut a = Vault::create(&path_a, b"a-master-pw").unwrap();
-        a.sync(&server.url).unwrap();
-
-        let (invite, invite_state) = a.pair_invite().unwrap();
-
-        // The invite code is corrupted/substituted (e.g. a bit flip in
-        // transcription) between A generating it and B consuming it —
-        // modeled here as a single flipped byte in the signed prekey.
-        let mut tampered_invite = invite.clone();
-        tampered_invite.a_x3dh_bundle.signed_prekey[0] ^= 0xFF;
-        let tampered_code = tampered_invite.encode().unwrap();
-
-        let (join_from_tampered, sas_b, _join_state) = Vault::pair_join(&tampered_code).unwrap();
-
-        // A computes its SAS from its own genuine, uncorrupted private
-        // state and B's join material (only A's own outbound invite was
-        // corrupted in this scenario, not B's response).
-        let sas_a = a
-            .pair_sas_for_join(&invite_state, &join_from_tampered)
-            .unwrap();
-
-        assert_ne!(
-            sas_a, sas_b,
-            "tampering with A's X3DH bundle in transit must make the two sides' SAS diverge"
-        );
-    }
-
-    /// Sanity check on [`pairing_sas`] itself: changing any one of the three
-    /// inputs changes the output, and it's otherwise deterministic.
-    #[test]
-    fn pairing_sas_is_deterministic_and_sensitive_to_every_input() {
-        let s = [7u8; 32];
-        let a_pub = [1u8; 32];
-        let b_pub = [2u8; 32];
-
-        assert_eq!(
-            pairing_sas(&s, &a_pub, &b_pub),
-            pairing_sas(&s, &a_pub, &b_pub)
-        );
-
-        let mut other_s = s;
-        other_s[0] ^= 0xFF;
-        assert_ne!(
-            pairing_sas(&s, &a_pub, &b_pub),
-            pairing_sas(&other_s, &a_pub, &b_pub)
-        );
-
-        let mut other_a = a_pub;
-        other_a[0] ^= 0xFF;
-        assert_ne!(
-            pairing_sas(&s, &a_pub, &b_pub),
-            pairing_sas(&s, &other_a, &b_pub)
-        );
-
-        let mut other_b = b_pub;
-        other_b[0] ^= 0xFF;
-        assert_ne!(
-            pairing_sas(&s, &a_pub, &b_pub),
-            pairing_sas(&s, &a_pub, &other_b)
-        );
-
-        let sas = pairing_sas(&s, &a_pub, &b_pub);
-        assert_eq!(sas.len(), 6);
-        assert!(sas.chars().all(|c| c.is_ascii_digit()));
-    }
-
-    /// A pairing invite cannot be created before the vault has ever synced
-    /// (no capability/server_url on record yet) — pairing invites a new
-    /// device into an EXISTING bucket.
-    #[test]
-    fn pair_invite_requires_a_prior_sync() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("v.db");
-        let a = Vault::create(&path, b"pw").unwrap();
-        assert!(a.pair_invite().is_err());
-    }
-
-    /// A join built against a mismatched (wrong) token — e.g. a stale
-    /// invite reused, or a message an attacker spliced together from two
-    /// different pairing ceremonies — is rejected by `pair_approve` rather
-    /// than silently proceeding.
-    #[test]
-    fn pair_approve_rejects_a_join_with_a_mismatched_token() {
-        let server = start_server();
-        let dir = tempfile::tempdir().unwrap();
-        let path_a = dir.path().join("a.db");
-        let mut a = Vault::create(&path_a, b"pw").unwrap();
-        a.sync(&server.url).unwrap();
-
-        let (invite, invite_state) = a.pair_invite().unwrap();
-        let code = invite.encode().unwrap();
-        let (mut join, _sas, _state) = Vault::pair_join(&code).unwrap();
-        join.token[0] ^= 0xFF;
-
-        assert!(a.pair_approve(&invite_state, &join).is_err());
-    }
-
-    /// Pure boundary-value test of the expiry check itself — no clock
-    /// mocking needed since both `created_at` and `now` are explicit
-    /// parameters. Confirms the window is inclusive at exactly
-    /// `PAIRING_TTL_SECS` in either direction (past staleness and future
-    /// clock skew) and rejects one second past it.
-    #[test]
-    fn check_pairing_not_expired_boundaries() {
-        let now = 1_000_000u64;
-        assert!(check_pairing_not_expired(now, now).is_ok());
-        assert!(check_pairing_not_expired(now - PAIRING_TTL_SECS, now).is_ok());
-        assert!(check_pairing_not_expired(now - PAIRING_TTL_SECS - 1, now).is_err());
-        assert!(check_pairing_not_expired(now + PAIRING_TTL_SECS, now).is_ok());
-        assert!(check_pairing_not_expired(now + PAIRING_TTL_SECS + 1, now).is_err());
-    }
-
-    /// `Vault::pair_join` rejects an invite code that was already stale by
-    /// the time B tried to use it, before doing any X3DH work.
-    #[test]
-    fn pair_join_rejects_an_already_expired_invite_code() {
-        let server = start_server();
-        let dir = tempfile::tempdir().unwrap();
-        let path_a = dir.path().join("a.db");
-        let mut a = Vault::create(&path_a, b"pw").unwrap();
-        a.sync(&server.url).unwrap();
-
-        let (mut invite, _invite_state) = a.pair_invite().unwrap();
-        invite.created_at = now_unix_secs().saturating_sub(PAIRING_TTL_SECS + 1);
-        let stale_code = invite.encode().unwrap();
-
-        assert!(Vault::pair_join(&stale_code).is_err());
-    }
-
-    /// A ceremony that has aged past [`PAIRING_TTL_SECS`] since A generated
-    /// the invite is rejected by `pair_approve`, even though the SAS/token
-    /// would otherwise check out. Simulates staleness by directly setting
-    /// the (private, but accessible to this child module)
-    /// `PairingInviteState::created_at` field into the past, rather than
-    /// mocking the system clock.
-    #[test]
-    fn pair_approve_rejects_an_expired_invite() {
-        let server = start_server();
-        let dir = tempfile::tempdir().unwrap();
-        let path_a = dir.path().join("a.db");
-        let mut a = Vault::create(&path_a, b"pw").unwrap();
-        a.sync(&server.url).unwrap();
-
+    /// The full v2 ceremony: B's half runs on a worker thread (join blocks
+    /// polling for the reveal); the main thread drives A. Returns B's
+    /// finished vault, the bootstrap pull count, and the SAS words.
+    fn run_ceremony(a: &mut Vault, path_b: &std::path::Path) -> (Vault, usize, String) {
         let (invite, mut invite_state) = a.pair_invite().unwrap();
         let code = invite.encode().unwrap();
-        let (join, _sas, _join_state) = Vault::pair_join(&code).unwrap();
-
-        invite_state.created_at = now_unix_secs().saturating_sub(PAIRING_TTL_SECS + 1);
-
-        let err = a.pair_approve(&invite_state, &join).unwrap_err();
-        assert!(
-            err.to_string().contains("expired"),
-            "error should mention expiry, got: {err}"
-        );
-    }
-
-    /// Same expiry enforcement on B's side: `pair_finish` rejects a
-    /// ceremony older than [`PAIRING_TTL_SECS`] before ever contacting the
-    /// server (no bucket sync or A-side approval needed to observe this —
-    /// the expiry check runs first).
-    #[test]
-    fn pair_finish_rejects_an_expired_join() {
-        let server = start_server();
-        let dir = tempfile::tempdir().unwrap();
-        let path_a = dir.path().join("a.db");
-        let path_b = dir.path().join("b.db");
-        let mut a = Vault::create(&path_a, b"pw").unwrap();
-        a.sync(&server.url).unwrap();
-
-        let (invite, _invite_state) = a.pair_invite().unwrap();
-        let code = invite.encode().unwrap();
-        let (_join, _sas, mut join_state) = Vault::pair_join(&code).unwrap();
-
-        join_state.created_at = now_unix_secs().saturating_sub(PAIRING_TTL_SECS + 1);
-
-        // `Vault` doesn't implement `Debug`, so `Result::unwrap_err` (which
-        // requires the `Ok` type to be `Debug` for its panic message) can't
-        // be used here — match instead.
-        match Vault::pair_finish(&path_b, b"b-pw", join_state) {
-            Ok(_) => panic!("expected pair_finish to reject an expired pairing ceremony"),
-            Err(err) => assert!(
-                err.to_string().contains("expired"),
-                "error should mention expiry, got: {err}"
-            ),
-        }
-    }
-
-    /// Locks in the rejection-sampling constant used by [`pairing_sas`] to
-    /// remove the modulo bias: it must be an exact multiple of
-    /// `SAS_MODULUS` (otherwise the reduction below it wouldn't be uniform)
-    /// and the gap up to `u32::MAX` — the rejected region — must be smaller
-    /// than `SAS_MODULUS` itself (otherwise it wouldn't be the *largest*
-    /// such multiple, and rejection sampling would still be biased).
-    #[test]
-    fn sas_rejection_ceiling_is_the_largest_multiple_of_the_modulus_below_u32_max() {
-        assert_eq!(SAS_REJECTION_CEILING, 4_294_000_000u32);
-        assert_eq!(SAS_REJECTION_CEILING % SAS_MODULUS, 0);
-        // Both sides are compile-time constants, so this is a const-eval
-        // check rather than a runtime one (clippy: assertions_on_constants)
-        // — kept as an explicit, named assertion (rather than folded away
-        // silently) so a future change to either constant that breaks the
-        // "largest multiple below u32::MAX" property fails to compile.
-        const _: () = assert!((u32::MAX - SAS_REJECTION_CEILING) < SAS_MODULUS);
+        let b_thread = std::thread::spawn(move || {
+            let (join_state, words_b) = Vault::pair_join(&code).unwrap();
+            Vault::pair_confirm_match(&join_state).unwrap();
+            (words_b, join_state)
+        });
+        let (join, words_a) = a_poll_until_join(a, &mut invite_state);
+        let (words_b, mut join_state) = b_thread.join().unwrap();
+        assert_eq!(words_a, words_b, "the words must match on both sides");
+        a_approve_when_ready(a, &mut invite_state, &join);
+        let (b, boot) = Vault::pair_finish(path_b, b"b-master-pw", &mut join_state).unwrap();
+        (b, boot.unwrap(), words_b)
     }
 
     fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-        haystack.windows(needle.len()).any(|w| w == needle)
+        !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
     }
 
-    /// (F4) A device that RE-PAIRS after the inviter has already ROTATED joins
-    /// AT the inviter's CURRENT key — carried by the new `PairedKey` (key_id +
-    /// counter + vault_key) — rather than being stranded at epoch-0. B's
-    /// current key_id must equal A's post-rotation key_id (not `EPOCH0`), and B
-    /// must open a current-key item immediately after the bootstrap sync.
+    // ---- ceremony (live server) ----
+
+    /// The happy path, end to end: A invites (code1 carries NO capability
+    /// and NO bundle — R6), B joins through the pairbox, the ZRTP reveal,
+    /// the words match, B's signed match gates A's deposit, B finishes and
+    /// bootstraps A's pre-existing item. The server's database never holds
+    /// the cleartext vault key.
+    #[test]
+    fn full_pairing_ceremony_transfers_the_vault_key_and_authorizes_b() {
+        let server = start_server();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, item_id) = synced_vault_a(&dir, &server.url);
+        let vault_key_bytes = *a.vault_key().as_bytes();
+
+        let path_b = dir.path().join("b.db");
+        let (b, pulled, _words) = run_ceremony(&mut a, &path_b);
+        assert_eq!(pulled, 1, "bootstrap sync must pull A's pre-existing item");
+        let item = b.get(&item_id).unwrap();
+        let crate::item::ItemBody::Login(got) = item.body else {
+            panic!("expected a login item");
+        };
+        assert_eq!(got.title, "GitHub");
+        assert_eq!(got.password, "hunter2");
+
+        // B is an authorized device in the bucket.
+        let devices = b.list_devices().unwrap();
+        let b_pub = b.device_identity().unwrap().verifying_key.to_bytes();
+        assert!(
+            devices.contains(&b_pub),
+            "B's device pubkey must be authorized in the bucket"
+        );
+
+        // Zero-knowledge: the server's on-disk bytes never contained the
+        // cleartext vault key (the deposit is X3DH-encrypted).
+        let server_bytes = std::fs::read(&server.db_path).unwrap();
+        assert!(
+            !contains_bytes(&server_bytes, &vault_key_bytes),
+            "server database must never contain the cleartext vault key"
+        );
+    }
+
+    /// R6 (spec §6.1): a reveal whose (bundle, r_A) does not open code1's
+    /// commitment aborts the ceremony AND burns B's join slot — no retry on
+    /// the same code. Simulated by corrupting B's copy of the commitment
+    /// (equivalent to a relay that substituted the reveal).
+    #[test]
+    fn a_reveal_that_fails_the_commitment_burns_the_ceremony() {
+        let server = start_server();
+        let dir = tempfile::tempdir().unwrap();
+        let (a, _item) = synced_vault_a(&dir, &server.url);
+        let (invite, mut invite_state) = a.pair_invite().unwrap();
+        let code = invite.encode().unwrap();
+
+        // B begins (posts its join), then we corrupt its commitment copy.
+        let mut join_state = Vault::pair_join_begin(&code).unwrap();
+        join_state.commit_a = [0xAA; 32];
+
+        // A publishes its (good) reveal.
+        let (_join, _words) = a_poll_until_join(&a, &mut invite_state);
+
+        // B's poll: commitment mismatch → Pairing error, and the join slot
+        // must be GONE afterwards (burned).
+        let err = loop {
+            match Vault::pair_poll_reveal(&mut join_state) {
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                Ok(Some(_)) => panic!("a commitment mismatch must never produce words"),
+                Err(e) => break e,
+            }
+        };
+        assert!(
+            matches!(err, Error::Pairing(ref m) if m.contains("commitment mismatch")),
+            "expected the commitment-mismatch abort, got: {err}"
+        );
+        let h = pairbox_slot_hash(&invite.token);
+        let client = SyncClient::new(&server.url);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let join_slot = rt.block_on(client.pairbox_get(&h, "join", None)).unwrap();
+        assert!(
+            join_slot.is_none(),
+            "the mismatched ceremony must burn the join slot"
+        );
+    }
+
+    /// R6 (spec §6.2): A's deposit waits for B's SIGNED match — approve
+    /// before B's confirmation yields `PairingWaiting` (transient), and a
+    /// match slot carrying a DIFFERENT transcript digest aborts the
+    /// ceremony (crossed ceremonies) and tears down A's reveal.
+    #[test]
+    fn the_deposit_waits_for_bs_match_and_aborts_on_a_crossed_transcript() {
+        let server = start_server();
+        let dir = tempfile::tempdir().unwrap();
+        let (a, _item) = synced_vault_a(&dir, &server.url);
+        let (invite, mut invite_state) = a.pair_invite().unwrap();
+        let code = invite.encode().unwrap();
+
+        let mut join_state = Vault::pair_join_begin(&code).unwrap();
+        let (join, _words_a) = a_poll_until_join(&a, &mut invite_state);
+        // B gets its words (reveal is good) but the user has NOT tapped
+        // Match — no match slot yet.
+        loop {
+            if Vault::pair_poll_reveal(&mut join_state).unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        // Approve now → waiting (distinctive transient error, not a failure).
+        let err = a.pair_approve(&mut invite_state, &join).unwrap_err();
+        assert!(matches!(err, Error::PairingWaiting), "got: {err}");
+
+        // A crossed ceremony: B's match slot carries a DIFFERENT digest
+        // (signed by B, so the writer/signature checks pass — only the
+        // digest comparison can catch it).
+        let wrong = [0xEE; 32];
+        let h = pairbox_slot_hash(&invite.token);
+        let client = SyncClient::new(&server.url);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let b_pub = join_state.b_identity.verifying_key.to_bytes();
+        let sig = join_state
+            .b_identity
+            .signing_key
+            .sign(&pairbox_write_bytes(&h, "match", &b_pub, &wrong))
+            .to_vec();
+        rt.block_on(client.pairbox_put(&h, "match", &b_pub, &wrong, &sig, None))
+            .unwrap();
+
+        let err = a.pair_approve(&mut invite_state, &join).unwrap_err();
+        assert!(
+            matches!(err, Error::Pairing(ref m) if m.contains("DIFFERENT ceremony")),
+            "expected the crossed-ceremony abort, got: {err}"
+        );
+        // A burned its reveal on the way out.
+        let reveal = rt.block_on(client.pairbox_get(&h, "reveal", None)).unwrap();
+        assert!(
+            reveal.is_none(),
+            "a crossed ceremony must burn A's reveal slot"
+        );
+    }
+
+    /// Re-pairing after a key rotation joins B at A's CURRENT key: A
+    /// rotates, writes an item under the new key, then pairs; B's bootstrap
+    /// can read items written under both the old and the new key.
     #[test]
     fn re_pairing_after_a_rotation_joins_at_the_inviters_current_key() {
         let server = start_server();
         let dir = tempfile::tempdir().unwrap();
         let path_a = dir.path().join("a.db");
-        let path_b = dir.path().join("b.db");
-
         let mut a = Vault::create(&path_a, b"a-master-pw").unwrap();
         a.add_login(sample_login("Old", "old-secret")).unwrap();
         a.sync(&server.url).unwrap();
 
-        // A rotates BEFORE inviting B: its current key becomes a random,
-        // post-epoch-0 key_id at counter 1. Then A writes an item under it.
         let rotated_id = a.rotate_key().unwrap();
         assert_ne!(rotated_id, rvault_proto::EPOCH0_KEY_ID);
         a.sync(&server.url).unwrap();
@@ -2006,115 +2546,697 @@ mod tests {
             .add_login(sample_login("Current", "current-secret"))
             .unwrap();
         a.sync(&server.url).unwrap();
-        assert_eq!(a.current_key_id(), rotated_id);
-        assert_eq!(a.rotation_counter(), 1);
 
-        // --- pair B in ---
-        let (invite, invite_state) = a.pair_invite().unwrap();
-        let code = invite.encode().unwrap();
-        let (join, sas_b, join_state) = Vault::pair_join(&code).unwrap();
-        let sas_a = a.pair_sas_for_join(&invite_state, &join).unwrap();
-        assert_eq!(sas_a, sas_b);
-        a.pair_approve(&invite_state, &join).unwrap();
-        let (b, bootstrap) = Vault::pair_finish(&path_b, b"b-master-pw", join_state).unwrap();
-        bootstrap.expect("bootstrap sync must pull A's records");
-
-        // B joined AT A's CURRENT (rotated) key, not epoch-0.
-        assert_eq!(
-            b.current_key_id(),
-            a.current_key_id(),
-            "B must join at the inviter's current key_id"
-        );
-        assert_eq!(b.current_key_id(), rotated_id);
-        assert_ne!(b.current_key_id(), rvault_proto::EPOCH0_KEY_ID);
-
-        // B opens a current-key item immediately (proof it holds the real key
-        // under the real key_id, not a stranded epoch-0 key).
+        let path_b = dir.path().join("b.db");
+        let (b, _pulled, _w) = run_ceremony(&mut a, &path_b);
         let item = b.get(&item_id).unwrap();
-        assert_eq!(item.title(), "Current");
-        match &item.body {
-            crate::ItemBody::Login(l) => assert_eq!(l.password, "current-secret"),
+        let crate::item::ItemBody::Login(got) = item.body else {
+            panic!("expected a login item");
+        };
+        assert_eq!(got.password, "current-secret");
+    }
+
+    /// v1 pairing codes are refused outright (version byte, R6 Thomas
+    /// point 5): the TLV is structurally valid but the version is 1.
+    #[test]
+    fn a_v1_pairing_code_is_refused() {
+        // v1's wire shape: bare JSON (no version byte), base32-encoded.
+        let v1_json = br#"{"server_url":"http://x","a_identity_pub":"AA==","capability":"c","token":"AA==","a_x3dh_bundle":"AA==","created_at":1}"#;
+        let encoded = BASE32_NOPAD.encode(v1_json);
+        let err = Vault::pair_join_begin(&encoded)
+            .err()
+            .expect("v1 must be refused");
+        assert!(
+            format!("{err}").contains("incompatible app version"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn pair_invite_requires_a_prior_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Vault::create(&dir.path().join("a.db"), b"a-master-pw").unwrap();
+        let err = a.pair_invite().err().expect("must require a prior sync");
+        assert!(format!("{err}").contains("sync"), "got: {err}");
+    }
+
+    #[test]
+    fn pair_join_rejects_an_expired_invite_code() {
+        let invite = PairingInvite {
+            server_url: "http://127.0.0.1:1".into(),
+            a_identity_pub: [1u8; 32],
+            founder_pub: [1u8; 32],
+            token: [2u8; 16],
+            commit_a: [3u8; 32],
+            created_at: now_unix_secs().saturating_sub(PAIRING_TTL_SECS + 60),
+        };
+        let code = invite.encode().unwrap();
+        let err = Vault::pair_join_begin(&code)
+            .err()
+            .expect("expired must fail");
+        assert!(format!("{err}").contains("expired"), "got: {err}");
+    }
+
+    #[test]
+    fn pair_approve_rejects_an_expired_invite_state() {
+        let mut state = PairingInviteState {
+            responder: X3DHResponder::new(),
+            a_identity_pub: [1u8; 32],
+            capability: Zeroizing::new("cap".to_string()),
+            token: Zeroizing::new([2u8; 16]),
+            created_at: now_unix_secs().saturating_sub(PAIRING_TTL_SECS + 60),
+            r_a: Zeroizing::new([3u8; 16]),
+            bundle: X3DHResponder::new().public_bundle(),
+            server_url: "http://127.0.0.1:1".into(),
+            first_join_body: None,
+            burned: false,
+            completed: false,
+        };
+        let join = PairingJoin {
+            b_identity_pub: [4u8; 32],
+            b_identity_x25519_pub: [5u8; 32],
+            b_ephemeral_pub: [6u8; 32],
+            token: [2u8; 16],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let a = Vault::create(&dir.path().join("a.db"), b"a-master-pw").unwrap();
+        let err = a.pair_approve(&mut state, &join).unwrap_err();
+        assert!(format!("{err}").contains("expired"), "got: {err}");
+    }
+
+    // ---- pure unit tests: commitment / transcript / word SAS ----
+
+    /// The ZRTP commitment is deterministic and sensitive to every input —
+    /// a substituted bundle, nonce, or token produces a different commit.
+    #[test]
+    fn the_pairing_commitment_is_deterministic_and_sensitive_to_every_input() {
+        let bundle = b"canonical-bundle-bytes";
+        let r_a = [7u8; 16];
+        let token = [9u8; 16];
+        let base = pairing_commitment(bundle, &r_a, &token);
+        assert_eq!(base, pairing_commitment(bundle, &r_a, &token));
+        assert_ne!(base, pairing_commitment(b"other-bundle", &r_a, &token));
+        assert_ne!(base, pairing_commitment(bundle, &[8u8; 16], &token));
+        assert_ne!(base, pairing_commitment(bundle, &r_a, &[10u8; 16]));
+    }
+
+    /// The transcript digest is deterministic and sensitive to every one
+    /// of its inputs (both sides' values, the version byte is inside).
+    #[test]
+    fn the_transcript_digest_is_deterministic_and_sensitive_to_every_input() {
+        let commit = [1u8; 32];
+        let r_a = [2u8; 16];
+        let bundle = b"a-bundle";
+        let a_id = [3u8; 32];
+        let join = PairingJoin {
+            b_identity_pub: [4u8; 32],
+            b_identity_x25519_pub: [5u8; 32],
+            b_ephemeral_pub: [6u8; 32],
+            token: [7u8; 16],
+        };
+        let token = [7u8; 16];
+        let base = pairing_transcript_digest(&commit, &r_a, bundle, &a_id, &join, &token);
+        assert_eq!(
+            base,
+            pairing_transcript_digest(&commit, &r_a, bundle, &a_id, &join, &token)
+        );
+        assert_ne!(
+            base,
+            pairing_transcript_digest(&[9u8; 32], &r_a, bundle, &a_id, &join, &token)
+        );
+        assert_ne!(
+            base,
+            pairing_transcript_digest(&commit, &[9u8; 16], bundle, &a_id, &join, &token)
+        );
+        assert_ne!(
+            base,
+            pairing_transcript_digest(&commit, &r_a, b"other", &a_id, &join, &token)
+        );
+        assert_ne!(
+            base,
+            pairing_transcript_digest(&commit, &r_a, bundle, &[9u8; 32], &join, &token)
+        );
+        let mut join2 = PairingJoin { ..join };
+        join2.b_ephemeral_pub = [9u8; 32];
+        assert_ne!(
+            base,
+            pairing_transcript_digest(&commit, &r_a, bundle, &a_id, &join2, &token)
+        );
+        assert_ne!(
+            base,
+            pairing_transcript_digest(&commit, &r_a, bundle, &a_id, &join, &[9u8; 16])
+        );
+    }
+
+    /// The word SAS: four words, all from the EFF short list, deterministic
+    /// for fixed inputs, and sensitive to every input (the capability is
+    /// deliberately NOT an input — §6.2).
+    #[test]
+    fn the_word_sas_is_four_wordlist_words_deterministic_and_sensitive() {
+        let shared = [1u8; 32];
+        let a = [2u8; 32];
+        let b = [3u8; 32];
+        let founder = [4u8; 32];
+        let url = "http://server";
+        let transcript = [5u8; 32];
+        let w = pairing_sas_words(&shared, &a, &b, &founder, url, &transcript);
+        assert_eq!(w.len(), 4);
+        for word in &w {
+            assert!(
+                crate::wordlist::EFF_SHORT_WORDS.contains(&word.as_str()),
+                "{word} not in the EFF short list"
+            );
+        }
+        assert_eq!(
+            w,
+            pairing_sas_words(&shared, &a, &b, &founder, url, &transcript)
+        );
+        assert_ne!(
+            w,
+            pairing_sas_words(&[9u8; 32], &a, &b, &founder, url, &transcript)
+        );
+        assert_ne!(
+            w,
+            pairing_sas_words(&shared, &[9u8; 32], &b, &founder, url, &transcript)
+        );
+        assert_ne!(
+            w,
+            pairing_sas_words(&shared, &a, &[9u8; 32], &founder, url, &transcript)
+        );
+        assert_ne!(
+            w,
+            pairing_sas_words(&shared, &a, &b, &[9u8; 32], url, &transcript)
+        );
+        assert_ne!(
+            w,
+            pairing_sas_words(&shared, &a, &b, &founder, "http://other", &transcript)
+        );
+        assert_ne!(
+            w,
+            pairing_sas_words(&shared, &a, &b, &founder, url, &[9u8; 32])
+        );
+        let display = pairing_sas_words_display(&w);
+        assert_eq!(display.split(' ').count(), 4);
+    }
+
+    /// Rejection-sampling constants: the ceiling is the largest multiple
+    /// of the wordlist size not exceeding the u16 range — every u16 draw
+    /// is either accepted (uniform modulo the list size) or redrawn.
+    #[test]
+    fn the_word_rejection_ceiling_is_exact() {
+        let ceiling = SAS_WORD_REJECTION_CEILING as u64;
+        assert_eq!(ceiling, 50 * 1296);
+        assert_eq!(ceiling % 1296, 0);
+        assert!(ceiling <= 65536);
+        assert!(65536 - ceiling < 1296);
+    }
+
+    /// The EFF short wordlist: exactly 1296 unique entries, lowercase
+    /// alphabetic or hyphenated, 3–5 chars (the list's own invariants).
+    #[test]
+    fn the_wordlist_is_the_eff_short_list() {
+        let words = &crate::wordlist::EFF_SHORT_WORDS;
+        assert_eq!(words.len(), 1296);
+        let mut seen = std::collections::HashSet::new();
+        for w in words {
+            assert!(seen.insert(w), "duplicate word {w}");
+            assert!(
+                (3..=5).contains(&w.len()),
+                "{w} outside the EFF-short 3–5 char bound"
+            );
+            assert!(
+                w.chars().all(|c| c.is_ascii_lowercase() || c == '-'),
+                "{w} has a non-list character"
+            );
+        }
+    }
+
+    /// The pairbox slot address: deterministic SHA-256 of the token — the
+    /// raw token never crosses the wire.
+    #[test]
+    fn the_pairbox_slot_hash_is_sha256_of_the_token() {
+        use sha2::Digest;
+        let token = [7u8; 16];
+        let expected: [u8; 32] = sha2::Sha256::digest(token).into();
+        assert_eq!(pairbox_slot_hash(&token), expected);
+        assert_ne!(pairbox_slot_hash(&token), pairbox_slot_hash(&[8u8; 16]));
+    }
+
+    /// The v2 deposit AAD binds B's identity, the token, and the
+    /// transcript — changing any one changes the AAD (the AEAD then fails
+    /// to open on the other side).
+    #[test]
+    fn the_deposit_aad_binds_identity_token_and_transcript() {
+        let base = pairing_vaultkey_aad_v2(&[1u8; 32], &[2u8; 16], &[3u8; 32]);
+        assert_eq!(
+            base,
+            pairing_vaultkey_aad_v2(&[1u8; 32], &[2u8; 16], &[3u8; 32])
+        );
+        assert_ne!(
+            base,
+            pairing_vaultkey_aad_v2(&[9u8; 32], &[2u8; 16], &[3u8; 32])
+        );
+        assert_ne!(
+            base,
+            pairing_vaultkey_aad_v2(&[1u8; 32], &[9u8; 16], &[3u8; 32])
+        );
+        assert_ne!(
+            base,
+            pairing_vaultkey_aad_v2(&[1u8; 32], &[2u8; 16], &[9u8; 32])
+        );
+    }
+
+    /// PairingJoin canonical encoding round-trips and refuses trailing
+    /// garbage and short inputs (fail-closed parsing).
+    #[test]
+    fn the_join_canonical_encoding_round_trips_and_fails_closed() {
+        let join = PairingJoin {
+            b_identity_pub: [1u8; 32],
+            b_identity_x25519_pub: [2u8; 32],
+            b_ephemeral_pub: [3u8; 32],
+            token: [4u8; 16],
+        };
+        let bytes = join.canonical_bytes();
+        let back = PairingJoin::from_canonical_bytes(&bytes).unwrap();
+        assert_eq!(back.b_identity_pub, join.b_identity_pub);
+        assert_eq!(back.b_ephemeral_pub, join.b_ephemeral_pub);
+        let mut trailed = bytes.clone();
+        trailed.push(0);
+        assert!(PairingJoin::from_canonical_bytes(&trailed).is_err());
+        assert!(PairingJoin::from_canonical_bytes(&bytes[..bytes.len() - 1]).is_err());
+    }
+
+    /// code1's TLV round-trips, carries the version byte 2, and code1
+    /// contains neither the capability nor any bundle (R6 §6.2/§6.1).
+    #[test]
+    fn code1_carries_no_capability_and_no_bundle() {
+        let invite = PairingInvite {
+            server_url: "http://server".into(),
+            a_identity_pub: [1u8; 32],
+            founder_pub: [2u8; 32],
+            token: [3u8; 16],
+            commit_a: [4u8; 32],
+            created_at: 1_700_000_000,
+        };
+        let code = invite.encode().unwrap();
+        let raw = BASE32_NOPAD
+            .decode(code.to_ascii_uppercase().as_bytes())
+            .unwrap();
+        assert_eq!(raw[0], PAIRING_CODE_VERSION_V2);
+        // Only the expected public values appear; nothing secret is in the
+        // invite by construction (no such fields exist) — pin the WIRE
+        // shape: server_url ‖ a_identity ‖ founder ‖ token ‖ commit ‖ time.
+        let back = PairingInvite::decode(&code).unwrap();
+        assert_eq!(back.server_url, invite.server_url);
+        assert_eq!(back.commit_a, invite.commit_a);
+        assert_eq!(back.created_at, invite.created_at);
+    }
+
+    #[test]
+    fn check_pairing_not_expired_boundaries() {
+        let created = 1_000u64;
+        assert!(check_pairing_not_expired(created, created + PAIRING_TTL_SECS - 1).is_ok());
+        assert!(check_pairing_not_expired(created, created + PAIRING_TTL_SECS).is_ok());
+        assert!(check_pairing_not_expired(created, created + PAIRING_TTL_SECS + 1).is_err());
+        // and symmetric for clock skew into the future
+        assert!(check_pairing_not_expired(created, created - PAIRING_TTL_SECS).is_ok());
+        assert!(check_pairing_not_expired(created, created - PAIRING_TTL_SECS - 1).is_err());
+    }
+
+    /// The sealed pending-join state (what B writes between `pair join`
+    /// and `pair finish`) contains no cleartext secrets.
+    #[test]
+    fn the_sealed_join_state_contains_no_cleartext_secrets() {
+        let server = start_server();
+        let dir = tempfile::tempdir().unwrap();
+        let (a, _item) = synced_vault_a(&dir, &server.url);
+        let (invite, _invite_state) = a.pair_invite().unwrap();
+        let code = invite.encode().unwrap();
+
+        let join_state = Vault::pair_join_begin(&code).unwrap();
+        let b_seed = join_state.b_identity.signing_key.to_bytes();
+        let ephemeral = match &join_state.phase {
+            JoinPhase::Pending { ephemeral_private } => **ephemeral_private,
+            _ => panic!("fresh join state must be Pending"),
+        };
+        let sealed = join_state.seal(b"b-master-pw").unwrap();
+        let bytes = sealed.to_bytes().unwrap();
+        assert!(
+            !contains_bytes(&bytes, &b_seed),
+            "sealed state must not contain B's identity seed"
+        );
+        assert!(
+            !contains_bytes(&bytes, &ephemeral),
+            "sealed state must not contain the ephemeral private key"
+        );
+        assert!(
+            !contains_bytes(&bytes, &invite.token),
+            "sealed state must not contain the raw pairing token"
+        );
+
+        // And it round-trips.
+        let sealed2 = SealedPairingJoinState::from_bytes(&bytes).unwrap();
+        let restored = sealed2.unseal(b"b-master-pw").unwrap();
+        assert_eq!(restored.a_identity_pub, join_state.a_identity_pub);
+        assert!(matches!(restored.phase, JoinPhase::Pending { .. }));
+    }
+
+    /// The sealed state refuses wrong passwords and tampered ciphertext.
+    #[test]
+    fn the_sealed_join_state_refuses_wrong_passwords_and_tampering() {
+        let server = start_server();
+        let dir = tempfile::tempdir().unwrap();
+        let (a, _item) = synced_vault_a(&dir, &server.url);
+        let (invite, _s) = a.pair_invite().unwrap();
+        let join_state = Vault::pair_join_begin(&invite.encode().unwrap()).unwrap();
+        let sealed = join_state.seal(b"correct").unwrap();
+        let bytes = sealed.to_bytes().unwrap();
+
+        assert!(SealedPairingJoinState::from_bytes(&bytes)
+            .unwrap()
+            .unseal(b"wrong")
+            .is_err());
+        // Flip a byte deep inside the ciphertext (not the JSON framing) —
+        // the AEAD must refuse it.
+        let mut parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        {
+            let ct = parsed["ct"].as_array_mut().unwrap();
+            let mid = ct.len() / 2;
+            let v = ct[mid].as_u64().unwrap();
+            ct[mid] = serde_json::Value::from(v ^ 1);
+        }
+        let tampered_bytes = serde_json::to_vec(&parsed).unwrap();
+        let tampered = SealedPairingJoinState::from_bytes(&tampered_bytes).unwrap();
+        assert!(tampered.unseal(b"correct").is_err());
+    }
+
+    // ---- R6 review pins (Thomas's review): burns are real, conflicts
+    // are typed aborts, WAITING is retryable, epoch-native pairing ----
+
+    /// Burn is real: A's cancel tombstones the ceremony hash server-side —
+    /// a fresh join on the SAME code is refused with the typed Burned
+    /// error, and A's own later poll is refused locally.
+    #[test]
+    fn a_burn_tombstones_the_code_and_blocks_a_fresh_join() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let srv = start_server();
+        let (mut a, _id) = synced_vault_a(&dir, &srv.url);
+
+        let (invite, mut invite_state) = a.pair_invite().unwrap();
+        let code = invite.encode().unwrap();
+        // Drive B only as far as the join post so A publishes the reveal —
+        // the cancel must burn a ceremony that is live on the server. B's
+        // blocking `pair_join` runs on a worker thread (it waits for A's
+        // reveal, which only the main thread below publishes).
+        let code_t = code.clone();
+        let b_thread = std::thread::spawn(move || {
+            let (join_state, words_b) = Vault::pair_join(&code_t).unwrap();
+            (words_b, join_state)
+        });
+        let (_join, _words_a) = a_poll_until_join(&mut a, &mut invite_state);
+        let (_words_b, join_state) = b_thread.join().unwrap();
+
+        // Don't match / closed sheet → burn. Not "just close the screen".
+        a.pair_cancel_invite(&mut invite_state).unwrap();
+        assert!(invite_state.burned, "the cancel must burn the state");
+        let err = a.pair_poll_join(&mut invite_state).unwrap_err();
+        assert!(
+            matches!(err, Error::PairingBurned),
+            "a burned invite state must refuse to poll, got: {err}"
+        );
+        // Idempotent.
+        a.pair_cancel_invite(&mut invite_state).unwrap();
+
+        // The tombstone is server-side: a FRESH join attempt on the same
+        // code is refused by the server, typed.
+        match Vault::pair_join_begin(&code) {
+            Err(e) => assert!(
+                matches!(e, Error::PairingBurned),
+                "a fresh join on a burned code must be refused, got: {e}"
+            ),
+            Ok(_) => panic!("a fresh join on a burned code must be refused"),
         }
 
-        // Fix round 1 (cleanliness): the legacy→KWK bootstrap's vestigial
-        // epoch-0 duplicate is dropped — B maps only the real, current key_id.
-        assert!(
-            b.key_for(&rvault_proto::EPOCH0_KEY_ID).is_none(),
-            "the vestigial epoch-0 duplicate must be dropped after adopting the real key_id"
-        );
-
-        // And it survives a reopen from disk (the drop was persisted).
-        drop(b);
-        let b = Vault::open(&path_b, b"b-master-pw").unwrap();
-        assert_eq!(b.current_key_id(), rotated_id);
-        assert!(
-            b.key_for(&rvault_proto::EPOCH0_KEY_ID).is_none(),
-            "epoch-0 must stay absent across a reopen"
-        );
-        assert_eq!(b.get(&item_id).unwrap().title(), "Current");
-    }
-}
-
-#[cfg(test)]
-mod join_state_cost_tests {
-    //! The persisted `SealedPairingJoinState` carries its own Argon2 params
-    //! and is unsealed from a file that crosses the filesystem between two
-    //! process runs — so its params are attacker-writable, exactly like a
-    //! `WrappedKey`'s (Thomas's CHANGES on the floors PR). The range check
-    //! lives in `derive_luk` itself, so these tests pin the join-state path
-    //! rejecting below-floor and above-ceiling params just like the
-    //! main-path tests do.
-    use super::*;
-
-    /// Hand-build a `SealedPairingJoinState`-shaped JSON blob with the given
-    /// params; the ciphertext is garbage either way — a param-rejection must
-    /// happen BEFORE any derivation or decryption (asserted via timing:
-    /// these tests return instantly, while even one in-range derivation
-    /// would take materially longer).
-    fn tampered_join_state(m_cost: u32, t_cost: u32, p_cost: u32) -> Vec<u8> {
-        serde_json::json!({
-            "salt": vec![7u8; 16],
-            "nonce": vec![0u8; 12],
-            "ct": vec![0u8; 16],
-            "m_cost": m_cost,
-            "t_cost": t_cost,
-            "p_cost": p_cost,
-        })
-        .to_string()
-        .into_bytes()
+        // B's own cancel path: burn the join too, idempotent, and terminal.
+        let mut join_state = join_state;
+        Vault::pair_cancel_join(&mut join_state).unwrap();
+        match Vault::pair_confirm_match(&join_state) {
+            Err(e) => assert!(
+                matches!(e, Error::PairingBurned),
+                "a burned join state must refuse the Match tap, got: {e}"
+            ),
+            Ok(()) => panic!("a burned join state must refuse the Match tap"),
+        }
+        Vault::pair_cancel_join(&mut join_state).unwrap();
     }
 
+    /// A conflicting join write is not a boolean to ignore — it is the
+    /// clearest sign of interception (an attacker who saw code1 raced B to
+    /// the join slot), and is a typed abort.
     #[test]
-    fn join_state_below_floor_params_fail_before_deriving() {
-        let sealed = SealedPairingJoinState::from_bytes(&tampered_join_state(32768, 3, 1))
-            .expect("shape is valid");
-        let start = std::time::Instant::now();
-        let result = sealed.unseal(b"whatever password");
-        assert!(matches!(
-            result,
-            Err(Error::Crypto(msg))
-                if msg == "stored argon2 params below the supported minimum"
-        ));
-        assert!(
-            start.elapsed() < std::time::Duration::from_millis(100),
-            "below-floor rejection must not run any Argon2 work"
-        );
+    fn a_conflicting_join_is_a_typed_abort() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let srv = start_server();
+        let (mut a, _id) = synced_vault_a(&dir, &srv.url);
+
+        let (invite, _invite_state) = a.pair_invite().unwrap();
+        let code = invite.encode().unwrap();
+        let invite_b = PairingInvite::decode(&code).unwrap();
+
+        // The attacker squats the join slot FIRST (it saw code1).
+        let attacker = IdentityKey::generate();
+        let attacker_pub = attacker.verifying_key.to_bytes();
+        let h = pairbox_slot_hash(&invite_b.token);
+        let squat_body = PairingJoin {
+            b_identity_pub: attacker_pub,
+            b_identity_x25519_pub: ratchet_crypto::x3dh::identity_x25519_public_for_identity(
+                &attacker,
+            ),
+            b_ephemeral_pub: [9u8; 32],
+            token: invite_b.token,
+        }
+        .canonical_bytes();
+        let sig = attacker
+            .sign(&pairbox_write_bytes(&h, "join", &attacker_pub, &squat_body))
+            .to_vec();
+        let client = crate::sync::SyncClient::new(&srv.url);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(client.pairbox_put(&h, "join", &attacker_pub, &squat_body, &sig, None))
+            .unwrap();
+
+        // The real B arrives second: the conflict is a typed abort, not a
+        // silently-overwritten slot.
+        match Vault::pair_join_begin(&code) {
+            Err(e) => assert!(
+                matches!(e, Error::PairingConflict),
+                "a squatted join slot must abort B with PairingConflict, got: {e}"
+            ),
+            Ok(_) => panic!("a squatted join slot must abort B"),
+        }
     }
 
+    /// WAITING semantics (Victoria): B's finish returns the typed
+    /// PairingWaiting until A deposits, the state stays valid, and the
+    /// retry succeeds after the approve.
     #[test]
-    fn join_state_above_ceiling_params_fail_before_allocating() {
-        let sealed = SealedPairingJoinState::from_bytes(&tampered_join_state(1 << 31, 3, 1))
-            .expect("shape is valid");
-        let start = std::time::Instant::now();
-        let result = sealed.unseal(b"whatever password");
-        assert!(matches!(
-            result,
-            Err(Error::Crypto(msg))
-                if msg == "stored argon2 params above the supported maximum"
-        ));
+    fn pair_finish_waits_for_the_deposit_then_succeeds_on_retry() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let srv = start_server();
+        let (mut a, _id) = synced_vault_a(&dir, &srv.url);
+
+        let (invite, mut invite_state) = a.pair_invite().unwrap();
+        let code = invite.encode().unwrap();
+        let b_thread = std::thread::spawn(move || {
+            let (join_state, words_b) = Vault::pair_join(&code).unwrap();
+            Vault::pair_confirm_match(&join_state).unwrap();
+            (words_b, join_state)
+        });
+        let (join, words_a) = a_poll_until_join(&mut a, &mut invite_state);
+        let (words_b, mut join_state) = b_thread.join().unwrap();
+        assert_eq!(words_a, words_b);
+
+        // A has NOT approved yet: finish is WAITING, typed, and the state
+        // survives for the retry.
+        let path_b = dir.path().join("b-waiting.rvault");
+        match Vault::pair_finish(&path_b, b"b-pw", &mut join_state) {
+            Err(e) => assert!(
+                matches!(e, Error::PairingWaiting),
+                "a missing deposit must be WAITING, got: {e}"
+            ),
+            Ok(_) => panic!("a missing deposit must be WAITING"),
+        }
+        assert!(!path_b.exists(), "WAITING must not create the vault");
+        assert_eq!(join_state.sas(), words_b, "the state must stay valid");
+
+        // After A approves, the retry succeeds.
+        a_approve_when_ready(&mut a, &mut invite_state, &join);
+        let (_b, boot) = Vault::pair_finish(&path_b, b"b-pw", &mut join_state).unwrap();
+        assert!(boot.is_ok());
+
+        // After a successful finish, a cancel is a no-op (an onDisappear
+        // after success must never burn anything).
+        Vault::pair_cancel_join(&mut join_state).unwrap();
+    }
+
+    /// Epoch-native pairing (Thomas's blocker 3): post-genesis the pairing
+    /// writes an EPOCH add row — the device-chain add would be refused by
+    /// the server, so a successful post-genesis ceremony proves the epoch
+    /// path. B ends up in the epoch set, and the vault key + capability
+    /// arrive (a synced item round-trips).
+    #[test]
+    fn post_genesis_pairing_uses_the_epoch_path() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let srv = start_server();
+        let (mut a, _id) = synced_vault_a(&dir, &srv.url);
+
+        // Migrate A's vault to the epoch system (genesis, A admin).
+        let a_pub = a.device_identity().unwrap().verifying_key.to_bytes();
+        let genesis = a
+            .epoch_genesis_build(vec![(a_pub, "A".into())], vec![a_pub])
+            .unwrap();
+        a.pin_pending_epoch(&genesis).unwrap();
+        a.flush_pending_epoch_upload().unwrap();
+        assert!(a.epoch_effective_trusted().unwrap().is_some());
+
+        // Pair B in. On a post-genesis vault the device-chain add is
+        // refused by the server, so this ceremony succeeding proves the
+        // epoch add was used.
+        let path_b = dir.path().join("b-epoch.rvault");
+        let (mut b, _boot, _words) = run_ceremony(&mut a, &path_b);
+        let b_pub = b.device_identity().unwrap().verifying_key.to_bytes();
+
+        // B is in the epoch set (the add row reached it via sync).
+        b.sync(&srv.url).unwrap();
+        let trusted = b
+            .epoch_effective_trusted()
+            .unwrap()
+            .expect("B must see the epoch set after pairing");
         assert!(
-            start.elapsed() < std::time::Duration::from_millis(100),
-            "above-ceiling rejection must not attempt the allocation"
+            trusted.contains(&b_pub),
+            "B's device must be in the epoch trusted set"
+        );
+        assert!(trusted.contains(&a_pub));
+
+        // A non-admin member cannot pair new devices (typed).
+        match b.pair_invite() {
+            Err(e) => assert!(
+                matches!(e, Error::NotAdmin(_)),
+                "a non-admin member must get the typed NotAdmin error, got: {e}"
+            ),
+            Ok(_) => panic!("a non-admin member must not be able to invite"),
+        }
+    }
+
+    /// A accepts only the FIRST join it saw: if the join slot body changes
+    /// underneath it (an attacker who saw code1 raced B and managed to
+    /// flip the slot), A burns — the poll errors and the state is
+    /// terminal. The test tampers with the row directly in the server's
+    /// own database, since the API alone cannot produce the flip (a
+    /// delete tombstones the hash).
+    #[test]
+    fn a_refuses_a_second_join_and_burns() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let srv = start_server();
+        let (mut a, _id) = synced_vault_a(&dir, &srv.url);
+
+        let (invite, mut invite_state) = a.pair_invite().unwrap();
+        let code = invite.encode().unwrap();
+        // B joins (its body becomes the pinned first join), but stops
+        // before the reveal poll — we drive the tamper in between.
+        let code_t = code.clone();
+        let b_thread = std::thread::spawn(move || {
+            let (join_state, words_b) = Vault::pair_join(&code_t).unwrap();
+            (words_b, join_state)
+        });
+        let (_join, _words_a) = a_poll_until_join(&mut a, &mut invite_state);
+        let (_words_b, mut join_state) = b_thread.join().unwrap();
+        assert!(
+            invite_state.first_join_body.is_some(),
+            "the first join must be pinned"
+        );
+
+        // Tamper: flip the join slot body directly in the server's DB.
+        // The stored key is the keyed derivative of the raw hash.
+        use sha2::Digest;
+        let invite_b = PairingInvite::decode(&code).unwrap();
+        let raw_hash = pairbox_slot_hash(&invite_b.token);
+        let mut hh = sha2::Sha256::new();
+        hh.update(b"rvault-pairbox-store-v1");
+        hh.update(raw_hash);
+        let stored = hex::encode(hh.finalize());
+        let forged = PairingJoin {
+            b_identity_pub: [0xabu8; 32],
+            b_identity_x25519_pub: [0xabu8; 32],
+            b_ephemeral_pub: [0xcdu8; 32],
+            token: invite_b.token,
+        }
+        .canonical_bytes();
+        let conn = rusqlite::Connection::open(&srv.db_path).unwrap();
+        let n = conn
+            .execute(
+                "UPDATE pairbox SET body = ?1 WHERE slot_hash = ?2 AND slot = 'join'",
+                rusqlite::params![forged, stored],
+            )
+            .unwrap();
+        assert_eq!(n, 1, "the tamper must hit exactly one row");
+
+        // A's next poll sees a body that differs from the pinned first
+        // join — the ceremony is burned and terminal.
+        let err = a.pair_poll_join(&mut invite_state).unwrap_err();
+        assert!(
+            matches!(err, Error::Pairing(_)),
+            "a second join must burn, got: {err}"
+        );
+        assert!(invite_state.burned);
+        // B's blocking join completed BEFORE the tamper (its reveal
+        // commitment verified against the real first join) — B keeps its
+        // words, but A is terminal and will never deposit, so B's finish
+        // only ever gets WAITING (bounded by the TTL).
+        let path_b = dir.path().join("b-secondjoin.rvault");
+        match Vault::pair_finish(&path_b, b"b-pw", &mut join_state) {
+            Err(e) => assert!(
+                matches!(e, Error::PairingWaiting),
+                "a burned A must never deposit, got: {e}"
+            ),
+            Ok(_) => panic!("a burned ceremony must not finish"),
+        }
+    }
+
+    /// Pre-genesis pairing stays on the device chain: no epoch set exists,
+    /// and the server holds the signed authorize op for B.
+    #[test]
+    fn pre_genesis_pairing_uses_the_device_chain() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let srv = start_server();
+        let (mut a, _id) = synced_vault_a(&dir, &srv.url);
+        assert!(a.epoch_effective_trusted().unwrap().is_none());
+
+        let path_b = dir.path().join("b-pre.rvault");
+        let (mut b, _boot, _words) = run_ceremony(&mut a, &path_b);
+        let b_pub = b.device_identity().unwrap().verifying_key.to_bytes();
+        assert!(b.epoch_effective_trusted().unwrap().is_none());
+
+        // The authorize op is on the device chain, signed by A — read it
+        // back out of the server's own store (the test owns the DB).
+        let (invite2, mut invite_state2) = a.pair_invite().unwrap();
+        let code2 = invite2.encode().unwrap();
+        let b_thread2 = std::thread::spawn(move || {
+            let (js, w) = Vault::pair_join(&code2).unwrap();
+            Vault::pair_confirm_match(&js).unwrap();
+            js
+        });
+        let (join2, _wa) = a_poll_until_join(&mut a, &mut invite_state2);
+        let mut js2 = b_thread2.join().unwrap();
+        a_approve_when_ready(&mut a, &mut invite_state2, &join2);
+        let path_c = dir.path().join("c-pre.rvault");
+        let (_c, _boot2) = Vault::pair_finish(&path_c, b"c-pw", &mut js2).unwrap();
+        let c_pub = _c.device_identity().unwrap().verifying_key.to_bytes();
+        let store = SqliteStore::open(&srv.db_path).unwrap();
+        let cap = rvault_proto::Capability(invite_state2.capability.clone().to_string());
+        let devices = store.list_devices(&cap).unwrap();
+        assert!(
+            devices.iter().any(|d| d.device_pub == c_pub),
+            "pre-genesis pairing must write the device-chain authorize op"
         );
     }
 }

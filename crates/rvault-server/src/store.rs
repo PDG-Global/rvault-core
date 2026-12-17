@@ -14,7 +14,7 @@ use data_encoding::BASE32_NOPAD;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
-use rvault_proto::{Capability, DeviceEntry, PairingPayload, QueueDelta, Record};
+use rvault_proto::{Capability, DeviceEntry, QueueDelta, Record};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -38,6 +38,16 @@ pub enum ServerError {
     /// A SQLite / storage-layer failure.
     #[error("storage error: {0}")]
     Storage(String),
+    /// The signing device is not authorized to write (E4: post-genesis
+    /// the materialized set of the latest epoch decides; pre-genesis the
+    /// devices table).
+    #[error("not authorized")]
+    Forbidden,
+    /// An epoch write failed validation with the named rule (E4). Maps
+    /// to 422 so the client can tell "your epoch is invalid" from a
+    /// storage fault.
+    #[error("epoch rejected: {0}")]
+    EpochRejected(rvault_proto::EpochReject),
     /// A row was read back with a blob of the wrong length (e.g. a 32-byte
     /// key column holding something other than 32 bytes). This should
     /// never happen if only this crate ever wrote the row, but the reader
@@ -230,8 +240,34 @@ pub trait BlobStore: Send + Sync {
     ) -> Result<bool, ServerError>;
 
     /// Whether `device_pub` is currently authorized to write to `cap`'s
-    /// bucket.
+    /// bucket. Post-genesis (E4) the materialized device set of the
+    /// LATEST epoch decides — a revoked device is refused immediately;
+    /// pre-genesis the devices table, unchanged from before E4.
     fn is_authorized(&self, cap: &Capability, device_pub: &[u8; 32]) -> Result<bool, ServerError>;
+
+    /// The bucket's epoch head `(epoch_id, bincode blob)`, if a genesis
+    /// has landed (E4).
+    fn epoch_head(&self, cap: &Capability) -> Result<Option<(u64, Vec<u8>)>, ServerError>;
+
+    /// Epochs after `after` (exclusive), ascending, at most `limit` —
+    /// the gap-healing read behind `GET /v1/bucket/{cap}/epochs` (E4).
+    fn epochs_after(
+        &self,
+        cap: &Capability,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<(u64, Vec<u8>)>, ServerError>;
+
+    /// Validate and commit `epoch` for `cap`'s bucket in ONE transaction
+    /// (E4): signer authorization, chain validation against the STORED
+    /// head, the epoch row, the head pointer move, and the legacy 0xFE
+    /// record row land together or not at all. See
+    /// [`crate::epoch::put_epoch_tx`] for the full rule set.
+    fn put_epoch_checked(
+        &self,
+        cap: &Capability,
+        epoch: &rvault_proto::DeviceEpoch,
+    ) -> Result<crate::epoch::PutEpochOutcome, ServerError>;
 
     /// Deposits (or replaces) the opaque X3DH-pairing payload addressed to
     /// `payload.recipient_pub` in `cap`'s bucket (C2 Task 3 pairing — see
@@ -250,22 +286,37 @@ pub trait BlobStore: Send + Sync {
     /// Replacing an existing `(cap, recipient_pub)` deposit is always
     /// allowed — it's an upsert, not growth, so it can never itself push
     /// the bucket over the cap.
-    fn pair_deposit(&self, cap: &Capability, payload: &PairingPayload) -> Result<(), ServerError>;
-
-    /// Fetches AND ATOMICALLY DELETES the pairing payload addressed to
-    /// `recipient_pub` in `cap`'s bucket, if one exists — a strictly
-    /// one-time read. `Ok(None)` covers every case where there is nothing
-    /// to hand back: never deposited, already consumed by an earlier fetch,
-    /// or an unknown bucket (mirrors `is_authorized`'s "unknown cap reads as
-    /// absent, not an error" behavior, so this is never an existence
-    /// oracle). Deletion happens in the same transaction as the read, so two
-    /// concurrent fetches for the same `(cap, recipient_pub)` can never both
-    /// observe `Some` — only one caller ever gets the payload.
-    fn pair_fetch_consume(
+    /// Writes one pairbox slot (R6, spec §6.5). One write per
+    /// `(slot_hash, slot)`: an identical rewrite (same writer, body, sig)
+    /// is an idempotent [`PairboxPut::Idempotent`]; different content is
+    /// [`PairboxPut::Conflict`] — the first writer wins and a later
+    /// overwrite attempt must never succeed. Expired rows (older than the
+    /// pairing TTL) are invisible here and replaced. The global live-slot
+    /// cap rejects growth with [`ServerError::PairingBucketFull`]; an
+    /// idempotent rewrite never counts against the cap.
+    fn pairbox_put(
         &self,
-        cap: &Capability,
-        recipient_pub: &[u8; 32],
-    ) -> Result<Option<PairingPayload>, ServerError>;
+        slot_hash: &str,
+        slot: &str,
+        writer_pub: &[u8; 32],
+        body: &[u8],
+        sig: &[u8],
+        bucket: Option<&str>,
+    ) -> Result<PairboxPut, ServerError>;
+
+    /// Reads a live (non-expired) pairbox slot, `None` when absent or
+    /// expired (the two read identically — never an existence oracle).
+    fn pairbox_get(&self, slot_hash: &str, slot: &str) -> Result<Option<PairboxSlot>, ServerError>;
+
+    /// Deletes a pairbox slot, but only if `writer_pub` matches the row's
+    /// writer — a code1-holder must not wipe the other side's slots.
+    /// Returns whether a row was deleted.
+    fn pairbox_delete(
+        &self,
+        slot_hash: &str,
+        slot: &str,
+        writer_pub: &[u8; 32],
+    ) -> Result<bool, ServerError>;
 
     /// Deletes every pairing deposit whose `created_at` is at or before
     /// `now_unix() - pairing_ttl_secs` (this store's configured TTL, see
@@ -331,6 +382,46 @@ pub trait BlobStore: Send + Sync {
 /// separate type (rather than depending on `crate::config` directly) so
 /// this module's tests can construct arbitrary TTL/cap combinations without
 /// going through config-file parsing.
+/// One stored pairbox slot (R6). `bucket` is `Some` only for the `deposit`
+/// slot — the capability the depositing device proved authorization for;
+/// the deposit fetch check re-verifies the fetcher against it. The raw
+/// pairing token never appears here: `slot_hash` is `H(token)` and the
+/// body is opaque to the server.
+pub struct PairboxSlot {
+    pub writer_pub: [u8; 32],
+    pub body: Vec<u8>,
+    pub sig: Vec<u8>,
+    pub bucket: Option<String>,
+}
+
+/// Outcome of [`BlobStore::pairbox_put`] — the one-write rule needs three
+/// distinguishable results: freshly written, idempotent replay of the
+/// identical write, or a genuine overwrite attempt (rejected).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairboxPut {
+    Created,
+    Idempotent,
+    Conflict,
+    /// The ceremony hash is tombstoned (a burn happened — a Don't match,
+    /// a mismatch, a cancel): no writes until the TTL sweeps it.
+    Burned,
+}
+
+/// The value actually stored for a pairbox slot address:
+/// `SHA-256("rvault-pairbox-store-v1" ‖ slot_hash_bytes)`, hex. The raw
+/// slot hash is the fetch credential within the ceremony TTL, so the
+/// database never holds it directly — a database copy alone cannot be
+/// replayed against the live server (Thomas's review).
+fn stored_slot_hash(slot_hash: &str) -> Result<String, ServerError> {
+    use sha2::Digest;
+    let raw = hex::decode(slot_hash)
+        .map_err(|_| ServerError::Storage("malformed pairbox slot hash".into()))?;
+    let mut h = sha2::Sha256::new();
+    h.update(b"rvault-pairbox-store-v1");
+    h.update(&raw);
+    Ok(hex::encode(h.finalize()))
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct StoreOptions {
     /// Seconds a deposited pairing payload remains fetchable before it
@@ -344,6 +435,10 @@ pub struct StoreOptions {
     /// hold. Enforced only against brand-new items — see
     /// [`BlobStore::put_record_checked`]'s docs.
     pub max_records_per_bucket: u32,
+    /// Maximum simultaneously-live (non-expired) pairbox slots GLOBALLY
+    /// (R6, spec §6.5). Bounds disk abuse of the unauthenticated
+    /// token-keyed mailbox; the ceremony needs at most 4 slots per token.
+    pub pairbox_max_slots: u32,
     /// Maximum total ciphertext (`ct`) bytes a single bucket may hold,
     /// summed across every record in it. Enforced on every write that would
     /// actually store (insert or in-place update) — see
@@ -378,6 +473,7 @@ impl Default for StoreOptions {
             max_bucket_ct_bytes: 268_435_456,
             queue_ttl_secs: 604_800,
             max_queue_per_recipient: 256,
+            pairbox_max_slots: 4096,
         }
     }
 }
@@ -401,6 +497,15 @@ impl SqliteStore {
     /// TTL, 32 max pending deposits per bucket). Delegates to
     /// [`SqliteStore::open_with_options`] so existing callers/tests are
     /// unaffected by the TTL/cap feature.
+    /// Test-only: run a closure against the shared connection (the field
+    /// itself is private so only store internals and explicit helpers like
+    /// this one can touch it).
+    #[cfg(test)]
+    pub(crate) fn with_conn<R>(&self, f: impl FnOnce(&rusqlite::Connection) -> R) -> R {
+        let conn = self.conn.lock().unwrap();
+        f(&conn)
+    }
+
     pub fn open(path: &Path) -> Result<Self, ServerError> {
         Self::open_with_options(path, StoreOptions::default())
     }
@@ -457,6 +562,35 @@ impl SqliteStore {
                 depositor_pub BLOB NOT NULL,
                 sig BLOB NOT NULL,
                 PRIMARY KEY (cap, recipient_pub)
+            );
+            CREATE TABLE IF NOT EXISTS epochs (
+                cap TEXT NOT NULL,
+                epoch_id INTEGER NOT NULL,
+                blob BLOB NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (cap, epoch_id)
+            );
+            CREATE TABLE IF NOT EXISTS epoch_heads (
+                cap TEXT PRIMARY KEY,
+                head_epoch_id INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS pairbox (
+                slot_hash TEXT NOT NULL,
+                slot TEXT NOT NULL,
+                writer_pub BLOB NOT NULL,
+                body BLOB NOT NULL,
+                sig BLOB NOT NULL,
+                bucket TEXT,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (slot_hash, slot)
+            );
+            -- R6 (Thomas's review): a deleted slot tombstones its whole
+            -- ceremony hash — no slot under a burned hash accepts a write
+            -- again until the TTL sweeps the tombstone. This is what makes
+            -- a burn stick: the one-guess property the word SAS relies on.
+            CREATE TABLE IF NOT EXISTS pairbox_burned (
+                slot_hash TEXT PRIMARY KEY,
+                created_at INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS queue (
                 cap TEXT NOT NULL,
@@ -602,6 +736,23 @@ impl BlobStore for SqliteStore {
         // all access through this Mutex, and the transaction additionally
         // guarantees the whole sequence is all-or-nothing on error).
         let tx = conn.transaction()?;
+        // E4: authorization is checked INSIDE the write's transaction —
+        // an epoch removing the writer can commit between an outer check
+        // and this write, and only the in-transaction check is race-free
+        // (Thomas's rule 4). The app layer's pre-check is a fast path.
+        if !crate::epoch::is_authorized_tx(&tx, &cap.0, &rec.device_pub)? {
+            return Err(ServerError::Forbidden);
+        }
+        // E5 cutover: post-genesis the epoch log is the ONLY device-state
+        // mechanism — a tombstone record (0xFF) is refused outright (the
+        // client revoked-path 409s before ever writing one, so this is a
+        // defense against a custom/old client). A pre-genesis legacy
+        // bucket still accepts them: its tombstones anchor the genesis.
+        if rec.item_type_tag == rvault_proto::TOMBSTONE_ITEM_TYPE_TAG
+            && crate::epoch::has_epoch_head_tx(&tx, &cap.0)?
+        {
+            return Err(ServerError::Forbidden);
+        }
         let existing: Option<i64> = tx
             .query_row(
                 "SELECT version FROM records WHERE cap = ?1 AND item_id = ?2",
@@ -769,101 +920,164 @@ impl BlobStore for SqliteStore {
 
     fn is_authorized(&self, cap: &Capability, device_pub: &[u8; 32]) -> Result<bool, ServerError> {
         let conn = self.conn.lock().unwrap();
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM devices WHERE cap = ?1 AND device_pub = ?2",
-            params![cap.0, device_pub.to_vec()],
-            |r| r.get(0),
-        )?;
-        Ok(count > 0)
+        crate::epoch::is_authorized_tx(&conn, &cap.0, device_pub)
     }
 
-    fn pair_deposit(&self, cap: &Capability, payload: &PairingPayload) -> Result<(), ServerError> {
+    fn epoch_head(&self, cap: &Capability) -> Result<Option<(u64, Vec<u8>)>, ServerError> {
+        let conn = self.conn.lock().unwrap();
+        crate::epoch::epoch_head_tx(&conn, &cap.0)
+    }
+
+    fn epochs_after(
+        &self,
+        cap: &Capability,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<(u64, Vec<u8>)>, ServerError> {
+        let conn = self.conn.lock().unwrap();
+        crate::epoch::epochs_after_tx(&conn, &cap.0, after, limit)
+    }
+
+    fn put_epoch_checked(
+        &self,
+        cap: &Capability,
+        epoch: &rvault_proto::DeviceEpoch,
+    ) -> Result<crate::epoch::PutEpochOutcome, ServerError> {
         let mut conn = self.conn.lock().unwrap();
-        // Single transaction: the "is this a new recipient, and if so is
-        // the bucket already at its pending-deposit cap" check and the
-        // insert/upsert must happen atomically, or two concurrent deposits
-        // for different new recipients could both observe room under the
-        // cap and both insert, overshooting it.
+        let tx = conn.transaction()?;
+        let outcome = crate::epoch::put_epoch_tx(&tx, &cap.0, epoch)?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    fn pairbox_put(
+        &self,
+        slot_hash: &str,
+        slot: &str,
+        writer_pub: &[u8; 32],
+        body: &[u8],
+        sig: &[u8],
+        bucket: Option<&str>,
+    ) -> Result<PairboxPut, ServerError> {
+        let stored_hash = stored_slot_hash(slot_hash)?;
+        let mut conn = self.conn.lock().unwrap();
+        // One transaction: expire-this-slot cleanup, the burn check, the
+        // existence check, the cap check, and the insert must be atomic,
+        // or two concurrent first-writers could both see the slot empty.
         let tx = conn.transaction()?;
         let now = now_unix();
         let cutoff = now - self.opts.pairing_ttl_secs as i64;
-        let recipient_vec = payload.recipient_pub.to_vec();
-
-        let is_new_recipient: bool = tx.query_row(
-            "SELECT COUNT(*) FROM pairing WHERE cap = ?1 AND recipient_pub = ?2",
-            params![cap.0, recipient_vec],
-            |r| r.get::<_, i64>(0),
-        )? == 0;
-        if is_new_recipient {
-            // Replacing an existing (cap, recipient_pub) row is always
-            // allowed below — it's an upsert, not growth — so the cap is
-            // only ever enforced against *new* recipients.
-            let pending: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM pairing WHERE cap = ?1 AND created_at > ?2",
-                params![cap.0, cutoff],
-                |r| r.get(0),
-            )?;
-            if pending >= self.opts.max_pending_per_bucket as i64 {
-                return Err(ServerError::PairingBucketFull);
-            }
-        }
-
         tx.execute(
-            "INSERT INTO pairing (cap, recipient_pub, nonce, ct, depositor_pub, sig, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(cap, recipient_pub) DO UPDATE SET
-                nonce = excluded.nonce,
-                ct = excluded.ct,
-                depositor_pub = excluded.depositor_pub,
-                sig = excluded.sig,
-                created_at = excluded.created_at",
+            "DELETE FROM pairbox WHERE slot_hash = ?1 AND slot = ?2 AND created_at <= ?3",
+            params![stored_hash, slot, cutoff],
+        )?;
+        // R6: a burned ceremony hash refuses every write until the TTL
+        // sweeps the tombstone — the burn must stick (Thomas's review).
+        let burned: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pairbox_burned WHERE slot_hash = ?1 AND created_at > ?2)",
+            params![stored_hash, cutoff],
+            |r| r.get(0),
+        )?;
+        if burned {
+            return Ok(PairboxPut::Burned);
+        }
+        let existing: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = tx
+            .query_row(
+                "SELECT writer_pub, body, sig FROM pairbox WHERE slot_hash = ?1 AND slot = ?2",
+                params![stored_hash, slot],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((w, b, sg)) = existing {
+            let outcome = if w == writer_pub && b == body && sg == sig {
+                PairboxPut::Idempotent
+            } else {
+                PairboxPut::Conflict
+            };
+            return Ok(outcome);
+        }
+        let live: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM pairbox WHERE created_at > ?1",
+            params![cutoff],
+            |r| r.get(0),
+        )?;
+        if live >= self.opts.pairbox_max_slots as i64 {
+            return Err(ServerError::PairingBucketFull);
+        }
+        tx.execute(
+            "INSERT INTO pairbox (slot_hash, slot, writer_pub, body, sig, bucket, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
-                cap.0,
-                recipient_vec,
-                payload.nonce.to_vec(),
-                payload.ct,
-                payload.depositor_pub.to_vec(),
-                payload.sig,
-                now,
+                stored_hash,
+                slot,
+                writer_pub.to_vec(),
+                body,
+                sig,
+                bucket,
+                now
             ],
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(PairboxPut::Created)
     }
 
-    fn pair_fetch_consume(
-        &self,
-        cap: &Capability,
-        recipient_pub: &[u8; 32],
-    ) -> Result<Option<PairingPayload>, ServerError> {
-        let mut conn = self.conn.lock().unwrap();
-        // Single transaction: the read and the delete cannot be split across
-        // separate lock acquisitions, or two concurrent fetches could both
-        // observe the row before either deletes it (double-delivery of a
-        // payload meant to be strictly one-time).
-        let tx = conn.transaction()?;
+    fn pairbox_get(&self, slot_hash: &str, slot: &str) -> Result<Option<PairboxSlot>, ServerError> {
+        let stored_hash = stored_slot_hash(slot_hash)?;
+        let conn = self.conn.lock().unwrap();
         let cutoff = now_unix() - self.opts.pairing_ttl_secs as i64;
-        let row = tx
+        let row = conn
             .query_row(
-                "SELECT nonce, ct, depositor_pub, sig FROM pairing
-                 WHERE cap = ?1 AND recipient_pub = ?2 AND created_at > ?3",
-                params![cap.0, recipient_pub.to_vec(), cutoff],
-                |r| row_to_pairing_payload(*recipient_pub, r),
+                "SELECT writer_pub, body, sig, bucket FROM pairbox
+                 WHERE slot_hash = ?1 AND slot = ?2 AND created_at > ?3",
+                params![stored_hash, slot, cutoff],
+                |r| {
+                    let w: Vec<u8> = r.get(0)?;
+                    let writer_pub: [u8; 32] = w.try_into().map_err(|_| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Blob,
+                            "writer_pub wrong length".into(),
+                        )
+                    })?;
+                    Ok(PairboxSlot {
+                        writer_pub,
+                        body: r.get(1)?,
+                        sig: r.get(2)?,
+                        bucket: r.get(3)?,
+                    })
+                },
             )
             .optional()?;
-        let Some(payload) = row else {
-            // Either nothing was ever deposited, it was already consumed,
-            // or it exists but is expired — all three read identically as
-            // "nothing to hand back". An expired-but-present row is left
-            // for `gc_expired_pairings` to remove rather than deleted here.
-            return Ok(None);
-        };
-        tx.execute(
-            "DELETE FROM pairing WHERE cap = ?1 AND recipient_pub = ?2",
-            params![cap.0, recipient_pub.to_vec()],
+        Ok(row)
+    }
+
+    fn pairbox_delete(
+        &self,
+        slot_hash: &str,
+        slot: &str,
+        writer_pub: &[u8; 32],
+    ) -> Result<bool, ServerError> {
+        let stored_hash = stored_slot_hash(slot_hash)?;
+        let mut conn = self.conn.lock().unwrap();
+        // One transaction: the delete AND the tombstone. R6 (Thomas,
+        // review): ANY delete burns the whole ceremony hash — a slot's
+        // writer deleting it means this ceremony is over (cleanup after a
+        // successful pairing included; tokens are single-use, so the
+        // tombstone costs nothing) — and a burn must not free the slot
+        // for a retry.
+        let tx = conn.transaction()?;
+        let n = tx.execute(
+            "DELETE FROM pairbox WHERE slot_hash = ?1 AND slot = ?2 AND writer_pub = ?3",
+            params![stored_hash, slot, writer_pub.to_vec()],
         )?;
+        if n > 0 {
+            tx.execute(
+                "INSERT OR IGNORE INTO pairbox_burned (slot_hash, created_at) VALUES (?1, ?2)",
+                params![stored_hash, now_unix()],
+            )?;
+        }
         tx.commit()?;
-        Ok(Some(payload))
+        Ok(n > 0)
     }
 
     fn gc_expired_pairings(&self) -> Result<usize, ServerError> {
@@ -873,7 +1087,17 @@ impl BlobStore for SqliteStore {
             "DELETE FROM pairing WHERE created_at <= ?1",
             params![cutoff],
         )?;
-        Ok(deleted)
+        // R6: pairbox slots (and their burn tombstones) share the pairing
+        // TTL (same ceremony lifetime).
+        let deleted_pairbox = conn.execute(
+            "DELETE FROM pairbox WHERE created_at <= ?1",
+            params![cutoff],
+        )?;
+        conn.execute(
+            "DELETE FROM pairbox_burned WHERE created_at <= ?1",
+            params![cutoff],
+        )?;
+        Ok(deleted + deleted_pairbox)
     }
 
     fn queue_deposit(&self, cap: &Capability, delta: &QueueDelta) -> Result<u64, ServerError> {
@@ -884,6 +1108,11 @@ impl BlobStore for SqliteStore {
         // observe room under the cap (or the same next seq) and both
         // insert, overshooting the cap or colliding on the primary key.
         let tx = conn.transaction()?;
+        // E4: sender authorization inside the transaction (see
+        // put_record_checked — the outer check is only a fast path).
+        if !crate::epoch::is_authorized_tx(&tx, &cap.0, &delta.sender_pub)? {
+            return Err(ServerError::Forbidden);
+        }
         let now = now_unix();
         let cutoff = now - self.opts.queue_ttl_secs as i64;
         let recipient_vec = delta.recipient_pub.to_vec();
@@ -1077,7 +1306,7 @@ fn upsert_device(conn: &Connection, cap: &Capability, entry: &DeviceEntry) -> ru
     Ok(())
 }
 
-fn now_unix() -> i64 {
+pub(crate) fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -1098,7 +1327,7 @@ fn blob_to_array<const N: usize>(col: usize, v: Vec<u8>) -> rusqlite::Result<[u8
     })
 }
 
-fn row_to_record(r: &rusqlite::Row) -> rusqlite::Result<Record> {
+pub(crate) fn row_to_record(r: &rusqlite::Row) -> rusqlite::Result<Record> {
     let nonce_vec: Vec<u8> = r.get(4)?;
     let nonce = blob_to_array::<12>(4, nonce_vec)?;
     let device_pub_vec: Vec<u8> = r.get(7)?;
@@ -1123,27 +1352,6 @@ fn row_to_record(r: &rusqlite::Row) -> rusqlite::Result<Record> {
         device_pub,
         sig: r.get(8)?,
         seq: r.get::<_, i64>(9)? as u64,
-    })
-}
-
-/// Builds a [`PairingPayload`] from a `SELECT nonce, ct, depositor_pub, sig
-/// FROM pairing ...` row; `recipient_pub` is passed in separately since it's
-/// already known to the caller (the query's own `WHERE` predicate) rather
-/// than re-selected as a column.
-fn row_to_pairing_payload(
-    recipient_pub: [u8; 32],
-    r: &rusqlite::Row,
-) -> rusqlite::Result<PairingPayload> {
-    let nonce_vec: Vec<u8> = r.get(0)?;
-    let nonce = blob_to_array::<12>(0, nonce_vec)?;
-    let depositor_pub_vec: Vec<u8> = r.get(2)?;
-    let depositor_pub = blob_to_array::<32>(2, depositor_pub_vec)?;
-    Ok(PairingPayload {
-        recipient_pub,
-        nonce,
-        ct: r.get(1)?,
-        depositor_pub,
-        sig: r.get(3)?,
     })
 }
 
@@ -1195,28 +1403,27 @@ mod tests {
     /// Creates a fresh bucket for pairing tests, returning the capability
     /// and the founding device's pubkey (unused by most pairing tests, but
     /// kept so callers don't need to invent a throwaway device key).
-    fn create_test_bucket(store: &SqliteStore) -> (Capability, [u8; 32]) {
-        let first = [1u8; 32];
-        let cap = store.create_bucket(first, &[0u8; 64]).unwrap();
-        (cap, first)
-    }
 
     /// Test-only backdoor: directly rewrites a deposited pairing row's
     /// `created_at` to simulate age, without waiting real time out. Goes
     /// straight at the connection the same way the existing malformed-blob
     /// tests below do.
-    fn force_backdate_pairing(
-        store: &SqliteStore,
-        cap: &Capability,
-        recipient: &[u8; 32],
-        secs_ago: i64,
-    ) {
+
+    /// E4: the store authorizes every write INSIDE its transaction
+    /// (against the devices table pre-genesis, or the latest epoch's
+    /// materialized set post-genesis). Tests exercising fixture
+    /// records/payloads register the fixture device pubs directly —
+    /// they are not testing device authorization.
+    fn register_fixture_devices(store: &SqliteStore, cap: &Capability) {
         let conn = store.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE pairing SET created_at = ?1 WHERE cap = ?2 AND recipient_pub = ?3",
-            params![now_unix() - secs_ago, cap.0, recipient.to_vec()],
-        )
-        .unwrap();
+        for pk in [[9u8; 32], [5u8; 32], [4u8; 32]] {
+            conn.execute(
+                "INSERT OR IGNORE INTO devices (cap, device_pub, authorized_by, auth_sig, op_counter)
+                 VALUES (?1, ?2, ?2, ?3, 1)",
+                rusqlite::params![cap.0, &pk[..], &[0u8; 64][..]],
+            )
+            .unwrap();
+        }
     }
 
     fn sample_record(item_id: &str, version: u64) -> Record {
@@ -1402,6 +1609,7 @@ mod tests {
     fn put_record_checked_assigns_strictly_increasing_seq_even_for_identical_versions() {
         let (_dir, store) = open_store();
         let cap = store.create_bucket([1u8; 32], &[0u8; 64]).unwrap();
+        register_fixture_devices(&store, &cap);
 
         assert!(store
             .put_record_checked(&cap, &sample_record("item-1", 1))
@@ -1435,6 +1643,7 @@ mod tests {
     fn put_record_checked_does_not_consume_a_seq_on_a_rejected_stale_write() {
         let (_dir, store) = open_store();
         let cap = store.create_bucket([1u8; 32], &[0u8; 64]).unwrap();
+        register_fixture_devices(&store, &cap);
 
         assert!(store
             .put_record_checked(&cap, &sample_record("item-1", 5))
@@ -1467,7 +1676,9 @@ mod tests {
     fn seq_counters_are_independent_per_bucket() {
         let (_dir, store) = open_store();
         let cap_a = store.create_bucket([1u8; 32], &[0u8; 64]).unwrap();
+        register_fixture_devices(&store, &cap_a);
         let cap_b = store.create_bucket([2u8; 32], &[0u8; 64]).unwrap();
+        register_fixture_devices(&store, &cap_b);
 
         store
             .put_record_checked(&cap_a, &sample_record("a1", 1))
@@ -1513,6 +1724,7 @@ mod tests {
     fn put_record_checked_accepts_new_item_and_higher_version_rejects_stale() {
         let (_dir, store) = open_store();
         let cap = store.create_bucket([1u8; 32], &[0u8; 64]).unwrap();
+        register_fixture_devices(&store, &cap);
 
         // First write to a brand-new item_id is always accepted.
         assert!(store
@@ -1811,166 +2023,183 @@ mod tests {
         assert!(store.list_records(&cap, 0).is_err());
     }
 
-    fn sample_pairing_payload(recipient_pub: [u8; 32]) -> PairingPayload {
-        PairingPayload {
-            recipient_pub,
-            nonce: [4u8; 12],
-            ct: vec![1, 2, 3, 4, 5],
-            depositor_pub: [5u8; 32],
-            sig: vec![0x66; 64],
-        }
-    }
+    // ---- R6 pairbox store tests ----
 
+    /// One write per slot: identical replay is idempotent, different
+    /// content conflicts; the writer-scoped delete removes the row.
     #[test]
-    fn pair_deposit_then_fetch_consume_round_trips_and_is_one_time() {
+    fn pairbox_put_get_delete_round_trips_with_the_one_write_rule() {
         let (_dir, store) = open_store();
-        let cap = store.create_bucket([1u8; 32], &[0u8; 64]).unwrap();
-        let recipient = [2u8; 32];
-        let payload = sample_pairing_payload(recipient);
-
-        store.pair_deposit(&cap, &payload).unwrap();
-
-        let fetched = store
-            .pair_fetch_consume(&cap, &recipient)
-            .unwrap()
-            .expect("payload must be present after deposit");
-        assert_eq!(fetched.recipient_pub, payload.recipient_pub);
-        assert_eq!(fetched.nonce, payload.nonce);
-        assert_eq!(fetched.ct, payload.ct);
-        assert_eq!(fetched.depositor_pub, payload.depositor_pub);
-        assert_eq!(fetched.sig, payload.sig);
-
-        // One-time: a second fetch finds nothing, the row was consumed.
-        assert!(store
-            .pair_fetch_consume(&cap, &recipient)
-            .unwrap()
-            .is_none());
-    }
-
-    #[test]
-    fn pair_fetch_consume_returns_none_when_nothing_was_ever_deposited() {
-        let (_dir, store) = open_store();
-        let cap = store.create_bucket([1u8; 32], &[0u8; 64]).unwrap();
-        assert!(store
-            .pair_fetch_consume(&cap, &[9u8; 32])
-            .unwrap()
-            .is_none());
-    }
-
-    #[test]
-    fn pair_deposit_replaces_a_stale_undelivered_payload() {
-        let (_dir, store) = open_store();
-        let cap = store.create_bucket([1u8; 32], &[0u8; 64]).unwrap();
-        let recipient = [2u8; 32];
-
-        let first = sample_pairing_payload(recipient);
-        store.pair_deposit(&cap, &first).unwrap();
-
-        let mut second = sample_pairing_payload(recipient);
-        second.ct = vec![9, 9, 9];
-        store.pair_deposit(&cap, &second).unwrap();
-
-        let fetched = store.pair_fetch_consume(&cap, &recipient).unwrap().unwrap();
+        let h = "aa".repeat(32);
         assert_eq!(
-            fetched.ct,
-            vec![9, 9, 9],
-            "re-deposit must supersede the stale payload"
+            store
+                .pairbox_put(&h, "join", &[1u8; 32], b"body", b"sig", None)
+                .unwrap(),
+            crate::store::PairboxPut::Created
+        );
+        assert_eq!(
+            store
+                .pairbox_put(&h, "join", &[1u8; 32], b"body", b"sig", None)
+                .unwrap(),
+            crate::store::PairboxPut::Idempotent
+        );
+        assert_eq!(
+            store
+                .pairbox_put(&h, "join", &[1u8; 32], b"other", b"sig", None)
+                .unwrap(),
+            crate::store::PairboxPut::Conflict
+        );
+        let slot = store.pairbox_get(&h, "join").unwrap().unwrap();
+        assert_eq!(slot.body, b"body");
+        // non-writer delete: no-op
+        assert!(!store.pairbox_delete(&h, "join", &[2u8; 32]).unwrap());
+        assert!(store.pairbox_get(&h, "join").unwrap().is_some());
+        // writer delete
+        assert!(store.pairbox_delete(&h, "join", &[1u8; 32]).unwrap());
+        assert!(store.pairbox_get(&h, "join").unwrap().is_none());
+    }
+
+    /// R6 (Thomas's review): a delete TOMBSTONES the whole ceremony
+    /// hash — no slot under it accepts a write again until the TTL sweeps
+    /// the tombstone. This is what makes a burn stick; the one-guess
+    /// property the word SAS relies on.
+    #[test]
+    fn pairbox_delete_tombstones_the_hash_until_the_ttl_sweeps() {
+        let (_dir, store) = open_store();
+        let h = "bb".repeat(32);
+        assert_eq!(
+            store
+                .pairbox_put(&h, "join", &[1u8; 32], b"body", b"sig", None)
+                .unwrap(),
+            crate::store::PairboxPut::Created
+        );
+        // The writer deletes it (a burn) — every slot of this hash is now
+        // refused, not just the deleted one.
+        assert!(store.pairbox_delete(&h, "join", &[1u8; 32]).unwrap());
+        assert_eq!(
+            store
+                .pairbox_put(&h, "join", &[1u8; 32], b"body", b"sig", None)
+                .unwrap(),
+            crate::store::PairboxPut::Burned
+        );
+        assert_eq!(
+            store
+                .pairbox_put(&h, "reveal", &[2u8; 32], b"body", b"sig", None)
+                .unwrap(),
+            crate::store::PairboxPut::Burned
+        );
+        // The tombstone is swept by the pairing TTL together with slots.
+        store.gc_expired_pairings().unwrap();
+        // TTL is the default (non-zero) here, so the tombstone is still
+        // live — GC with a non-expired cutoff must not clear it.
+        assert_eq!(
+            store
+                .pairbox_put(&h, "match", &[3u8; 32], b"body", b"sig", None)
+                .unwrap(),
+            crate::store::PairboxPut::Burned
         );
     }
 
+    /// R6 (Thomas's stored-hash point): the database never holds the raw
+    /// slot hash — a database copy alone cannot be replayed against the
+    /// live server. The stored value is a keyed derivative.
     #[test]
-    fn pairing_payloads_are_scoped_per_bucket() {
-        let (_dir, store) = open_store();
-        let cap_a = store.create_bucket([1u8; 32], &[0u8; 64]).unwrap();
-        let cap_b = store.create_bucket([2u8; 32], &[0u8; 64]).unwrap();
-        let recipient = [3u8; 32];
-
-        store
-            .pair_deposit(&cap_a, &sample_pairing_payload(recipient))
-            .unwrap();
-
-        // Same recipient key, different bucket: nothing there.
-        assert!(store
-            .pair_fetch_consume(&cap_b, &recipient)
-            .unwrap()
-            .is_none());
-        // The real bucket still has it.
-        assert!(store
-            .pair_fetch_consume(&cap_a, &recipient)
-            .unwrap()
-            .is_some());
+    fn pairbox_stores_a_hash_of_the_slot_address_not_the_raw_hash() {
+        let (dir, store) = open_store();
+        let h = "cc".repeat(32);
+        assert_eq!(
+            store
+                .pairbox_put(&h, "join", &[1u8; 32], b"body", b"sig", None)
+                .unwrap(),
+            crate::store::PairboxPut::Created
+        );
+        // Reads through the raw hash resolve (the API hashes before the
+        // lookup)...
+        assert!(store.pairbox_get(&h, "join").unwrap().is_some());
+        // ...but the raw hash is not what is stored: a direct lookup keyed
+        // by the raw value finds nothing on disk.
+        {
+            let conn = rusqlite::Connection::open(dir.path().join("server.db")).unwrap();
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pairbox WHERE slot_hash = ?1",
+                    [h.clone()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 0, "the raw slot hash must not appear on disk");
+        }
+        // The burn tombstone is likewise stored keyed, not raw.
+        assert!(store.pairbox_delete(&h, "join", &[1u8; 32]).unwrap());
+        {
+            let conn = rusqlite::Connection::open(dir.path().join("server.db")).unwrap();
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pairbox_burned WHERE slot_hash = ?1",
+                    [h],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 0, "the raw slot hash must not appear in tombstones");
+        }
     }
 
-    /// The default 600s TTL must not hide a freshly-deposited payload:
-    /// `created_at = now` on deposit, so `now > now - 600` always holds.
-    /// (Also exercised implicitly by every other pairing round-trip test
-    /// above, all of which use the default-TTL `open_store()` helper.)
+    /// Expired slots are invisible to reads, can be overwritten, and are
+    /// swept by GC.
     #[test]
-    fn expired_pairing_is_not_returned_and_gc_deletes_it() {
+    fn pairbox_slots_expire_with_the_pairing_ttl() {
         let opts = StoreOptions {
-            pairing_ttl_secs: 600,
-            max_pending_per_bucket: 32,
-            max_records_per_bucket: 100_000,
-            max_bucket_ct_bytes: 268_435_456,
+            pairing_ttl_secs: 0, // everything is immediately expired
             ..Default::default()
         };
         let (_dir, store) = open_store_with_options(opts);
-        let (cap, _first) = create_test_bucket(&store);
-        let recipient = [7u8; 32];
-
+        let h = "bb".repeat(32);
         store
-            .pair_deposit(&cap, &sample_pairing_payload(recipient))
+            .pairbox_put(&h, "join", &[1u8; 32], b"body", b"sig", None)
             .unwrap();
-        force_backdate_pairing(&store, &cap, &recipient, 601);
-
-        // Expired: fetch must see nothing, even though the row is still
-        // physically present until GC runs.
-        assert!(store
-            .pair_fetch_consume(&cap, &recipient)
-            .unwrap()
-            .is_none());
-        // GC removes exactly the one expired row.
-        assert_eq!(store.gc_expired_pairings().unwrap(), 1);
+        assert!(store.pairbox_get(&h, "join").unwrap().is_none());
+        // expired rows don't hold the slot hostage — a fresh write lands
+        assert_eq!(
+            store
+                .pairbox_put(&h, "join", &[1u8; 32], b"new", b"sig2", None)
+                .unwrap(),
+            crate::store::PairboxPut::Created
+        );
     }
 
-    /// A bucket at its pending-deposit cap rejects a deposit for a brand
-    /// new recipient, but a deposit that merely replaces an existing
-    /// recipient's pending payload is always allowed (it's an upsert, so it
-    /// can never itself push the bucket over the cap).
+    /// The global live-slot cap rejects growth (maps to 429 at the route).
     #[test]
-    fn per_bucket_pending_cap_rejects_new_recipients_but_allows_replacement() {
+    fn the_global_pairbox_slot_cap_rejects_growth() {
         let opts = StoreOptions {
-            pairing_ttl_secs: 600,
-            max_pending_per_bucket: 2,
-            max_records_per_bucket: 100_000,
-            max_bucket_ct_bytes: 268_435_456,
+            pairbox_max_slots: 2,
             ..Default::default()
         };
         let (_dir, store) = open_store_with_options(opts);
-        let (cap, _f) = create_test_bucket(&store);
-
+        let h = "cc".repeat(32);
         store
-            .pair_deposit(&cap, &sample_pairing_payload([1u8; 32]))
+            .pairbox_put(&h, "join", &[1u8; 32], b"a", b"s", None)
             .unwrap();
         store
-            .pair_deposit(&cap, &sample_pairing_payload([2u8; 32]))
+            .pairbox_put(&h, "reveal", &[1u8; 32], b"b", b"s", None)
             .unwrap();
-
-        // 3rd distinct recipient exceeds the cap.
-        assert!(store
-            .pair_deposit(&cap, &sample_pairing_payload([3u8; 32]))
-            .is_err());
-
-        // Replacing an existing recipient's deposit is still allowed.
-        assert!(store
-            .pair_deposit(&cap, &sample_pairing_payload([1u8; 32]))
-            .is_ok());
+        let err = store
+            .pairbox_put(&h, "match", &[1u8; 32], b"c", b"s", None)
+            .unwrap_err();
+        assert!(matches!(err, ServerError::PairingBucketFull));
+        // an idempotent replay of an existing slot never counts as growth
+        assert_eq!(
+            store
+                .pairbox_put(&h, "join", &[1u8; 32], b"a", b"s", None)
+                .unwrap(),
+            crate::store::PairboxPut::Idempotent
+        );
     }
 
     #[test]
     fn malformed_length_device_pub_blob_returns_err_not_panic() {
         let (_dir, store) = open_store();
         let cap = store.create_bucket([1u8; 32], &[0u8; 64]).unwrap();
+        register_fixture_devices(&store, &cap);
 
         {
             let conn = store.conn.lock().unwrap();
@@ -1999,6 +2228,7 @@ mod tests {
         };
         let (_dir, store) = open_store_with_options(opts);
         let cap = store.create_bucket([1u8; 32], &[0u8; 64]).unwrap();
+        register_fixture_devices(&store, &cap);
 
         assert!(store
             .put_record_checked(&cap, &sample_record("item-1", 1))
@@ -2034,6 +2264,7 @@ mod tests {
         };
         let (_dir, store) = open_store_with_options(opts);
         let cap = store.create_bucket([1u8; 32], &[0u8; 64]).unwrap();
+        register_fixture_devices(&store, &cap);
 
         let mut small = sample_record("item-1", 1);
         small.ct = vec![0u8; 6];
@@ -2075,6 +2306,7 @@ mod tests {
         };
         let (_dir, store) = open_store_with_options(opts);
         let cap = store.create_bucket([1u8; 32], &[0u8; 64]).unwrap();
+        register_fixture_devices(&store, &cap);
 
         let mut rec = sample_record("item-1", 1);
         rec.ct = vec![0u8; 10]; // exactly at the cap
@@ -2104,6 +2336,7 @@ mod tests {
     fn default_caps_do_not_affect_an_ordinary_write() {
         let (_dir, store) = open_store();
         let cap = store.create_bucket([1u8; 32], &[0u8; 64]).unwrap();
+        register_fixture_devices(&store, &cap);
         assert!(store
             .put_record_checked(&cap, &sample_record("item-1", 1))
             .unwrap());
@@ -2141,6 +2374,7 @@ mod tests {
     fn queue_deposit_then_list_queue_round_trips_byte_for_byte() {
         let (_dir, store) = open_store();
         let cap = store.create_bucket([1u8; 32], &[0u8; 64]).unwrap();
+        register_fixture_devices(&store, &cap);
         let recipient = [2u8; 32];
         let delta = sample_queue_delta(recipient);
 
@@ -2164,6 +2398,7 @@ mod tests {
     fn queue_seq_is_monotonic_per_recipient_and_deposits_never_collide() {
         let (_dir, store) = open_store();
         let cap = store.create_bucket([1u8; 32], &[0u8; 64]).unwrap();
+        register_fixture_devices(&store, &cap);
         let recipient = [2u8; 32];
 
         let seq1 = store
@@ -2193,7 +2428,9 @@ mod tests {
     fn queue_is_scoped_per_recipient_and_per_bucket() {
         let (_dir, store) = open_store();
         let cap_a = store.create_bucket([1u8; 32], &[0u8; 64]).unwrap();
+        register_fixture_devices(&store, &cap_a);
         let cap_b = store.create_bucket([2u8; 32], &[0u8; 64]).unwrap();
+        register_fixture_devices(&store, &cap_b);
         let recipient_1 = [3u8; 32];
         let recipient_2 = [4u8; 32];
 
@@ -2231,6 +2468,7 @@ mod tests {
         };
         let (_dir, store) = open_store_with_options(opts);
         let cap = store.create_bucket([1u8; 32], &[0u8; 64]).unwrap();
+        register_fixture_devices(&store, &cap);
         let recipient = [7u8; 32];
 
         let seq = store
@@ -2258,6 +2496,7 @@ mod tests {
         };
         let (_dir, store) = open_store_with_options(opts);
         let cap = store.create_bucket([1u8; 32], &[0u8; 64]).unwrap();
+        register_fixture_devices(&store, &cap);
         let recipient = [2u8; 32];
 
         store
@@ -2293,6 +2532,7 @@ mod tests {
         };
         let (_dir, store) = open_store_with_options(opts);
         let cap = store.create_bucket([1u8; 32], &[0u8; 64]).unwrap();
+        register_fixture_devices(&store, &cap);
         let recipient = [2u8; 32];
 
         let seq = store

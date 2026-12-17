@@ -42,11 +42,15 @@ struct RvaultIOSApp: App {
     private func handle(_ phase: ScenePhase) {
         switch phase {
         case .background:
+            PrivacyShield.shared.show()
             backgroundLock.lock(session)
         case .active:
+            PrivacyShield.shared.hide()
             session.touch()
         case .inactive:
-            break
+            // Shield only an unlocked vault: on the lock screen the Face ID
+            // sheet makes the app inactive, and nothing there is secret.
+            if session.isUnlocked { PrivacyShield.shared.show() }
         @unknown default:
             break
         }

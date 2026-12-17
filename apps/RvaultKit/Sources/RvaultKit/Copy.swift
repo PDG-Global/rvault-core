@@ -28,8 +28,9 @@ public enum UnlockCopy {
     }
 }
 
-/// The "vault changed outside rvault" screen (R5 Tampered state).
-/// Read, copy and export still work; sync, pairing, key
+/// The "vault changed outside rvault" screen (R5 Tampered state). Wording
+/// fact-checked by Thomas and approved by the maintainer (26 Nov,
+/// Apple HIG version): read, copy and export still work; sync, pairing, key
 /// changes and edits are off for this vault only.
 public enum TamperedCopy {
     public static let title = "Vault Changed Outside rvault"
@@ -55,4 +56,39 @@ public enum TamperedCopy {
     /// One line for places that can't show the full screen (the AutoFill
     /// extension, a refused action's alert).
     public static let short = "This vault was changed outside rvault, so it’s read-only. Open rvault to export it."
+}
+
+/// Sync result wording shared by both apps.
+public enum SyncCopy {
+    public static let rateLimited = "The sync server is busy. Nothing was lost. Try Sync Now again in a minute."
+    public static let failed = "Couldn't sync. Check the server address and your connection."
+}
+
+/// Plain messages for the R6 pairing ceremony, shared by both apps.
+public enum PairingCopy {
+    /// A refused pairing, by reason (typed FFI codes -19…-22).
+    public static func refused(_ error: RvaultError) -> String {
+        if error.isPairingConflict {
+            return "Someone else already used this pairing code, so pairing stopped. " +
+                "Nothing was shared. Start again on both devices, and only show the code to your own device."
+        }
+        if error.isNotAdmin {
+            return "Only an admin device can pair new devices. Use an admin device to add this one."
+        }
+        if error.isPairingBurned {
+            return "This pairing code can't be used any more. Start again on both devices."
+        }
+        return "Pairing stopped. Start again on both devices."
+    }
+    /// B's join gave up because device A didn't respond within the pairing
+    /// window (the FFI reports that as WAITING).
+    public static let expired =
+        "The other device didn't respond in time, so this code expired. Start again on both devices."
+    public static let dontMatch =
+        "Pairing cancelled because the words didn't match. Nothing was shared. " +
+        "If you didn't expect this, someone may have tried to join with your code."
+    public static let leftForeground =
+        "Pairing stopped because rvault left the screen. Start again on both devices."
+    public static let compareHint =
+        "Check that the other device shows these same four words, in the same order."
 }

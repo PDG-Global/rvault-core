@@ -20,7 +20,7 @@ This directory contains everything needed to run it in production:
 
 ```sh
 cargo build --release -p rvault-server
-./target/release/rvault-server --config deploy/server.toml.example --bind 127.0.0.1:8787
+./rvault/target/release/rvault-server --config deploy/server.toml.example --bind 127.0.0.1:8787
 ```
 
 `--config <path>` loads a TOML file; `--bind` and `--db-path` are CLI flags

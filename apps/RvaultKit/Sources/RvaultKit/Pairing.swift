@@ -2,105 +2,147 @@
 import CRvaultFFI
 import Foundation
 
-/// Device A's invite state. Frees its handle on deinit. `sas`/`approve` route
-/// through the owning Vault (they need the vault handle).
-public final class PairInvite: @unchecked Sendable {
-    let state: OpaquePointer
-    public let code1: String
-    private weak var vault: Vault?
-    private var freed = false
-    init(state: OpaquePointer, code1: String, vault: Vault) { self.state = state; self.code1 = code1; self.vault = vault }
-    public func sas(code2: String) async throws -> String {
-        guard let v = vault else { throw RvaultError.decoding("vault gone") }
-        return try await v.pairSAS(state: state, code2: code2)
+/// The four comparison words of an R6 pairing ceremony, exactly as the FFI
+/// returned them. The app never derives or compares words itself; it only
+/// shows them (all four, same size on both devices) and asks the person.
+public struct PairingWords: Sendable, Equatable {
+    public let words: [String]
+    init(_ spaceJoined: String) {
+        words = spaceJoined.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
     }
-    public func approve(code2: String) async throws {
-        guard let v = vault else { throw RvaultError.decoding("vault gone") }
-        try await v.pairApprove(state: state, code2: code2)
-    }
-    deinit { if !freed { rvault_pair_invite_state_free(state) } }
 }
 
-/// Device B's join state. CONSUMED by `finish` (per the G C-ABI rule: the
-/// callee frees it on every return except -1/-2). We free in deinit ONLY when
-/// not consumed.
-///
-/// An `actor` (not a plain `@unchecked Sendable` class): `state` and
-/// `consumed` are only ever touched from actor-isolated context, so
-/// `finish`/`recomputeSAS` cannot race each other or themselves — the
-/// reuse guard below (checked-and-set atomically under actor isolation) is
-/// what actually prevents a second `finish`/`recomputeSAS` call from
-/// re-passing an already-consumed-and-freed handle into the FFI, which
-/// would be a double-free/use-after-free of the box holding the X3DH shared
-/// secret. `code2`/`sas` are immutable and set once at init, so they're
-/// exposed `nonisolated` for synchronous access (matching how callers
-/// already read `PairInvite.code1`).
-public actor PairJoin {
-    // OpaquePointer is not Sendable. `deinit` runs with no other live
-    // reference to `self` (by construction, same reasoning as
-    // `Vault.handle`'s doc comment), so it needs unescorted access to free
-    // this — hence `nonisolated(unsafe)` on this one stored property.
-    // Nothing about that weakens the actor-isolation safety property this
-    // type exists for: every OTHER read of `state` goes through
-    // `finish`/`recomputeSAS`, which are actor-isolated (so they cannot run
-    // concurrently with each other or with `deinit`), and both check the
-    // `consumed` guard (itself ordinary actor-isolated, non-unsafe, storage)
-    // before ever touching `state`.
-    private nonisolated(unsafe) let state: OpaquePointer
-    public nonisolated let code2: String
-    public nonisolated let sas: String
-    private var consumed = false
-    private init(state: OpaquePointer, code2: String, sas: String) { self.state = state; self.code2 = code2; self.sas = sas }
+/// Device A's side of the R6 ceremony (§6): show `code1` as a QR code, poll
+/// until B joins (then show the words), and after the person taps Match,
+/// `approve` until B's signed match arrives and the key is deposited.
+/// Frees its FFI handles on deinit.
+public final class PairInvite: @unchecked Sendable {
+    let state: OpaquePointer
+    /// Shown ONLY as a QR code (no text field, no clipboard, never logged).
+    public let code1: String
+    private weak var vault: Vault?
+    private let lock = NSLock()
+    /// B's join as A received it. A keeps the first join it saw and frees
+    /// it only in deinit (approve may be using it).
+    private var join: OpaquePointer?
 
-    public static func join(code1: String) throws -> PairJoin {
-        var code2: UnsafeMutablePointer<CChar>? = nil
-        var sas: UnsafeMutablePointer<CChar>? = nil
-        var st: OpaquePointer? = nil
-        let rc = rvault_pair_join(code1, &code2, &sas, &st)
-        guard rc == 0, let code2, let sas, let st else { throw RvaultError.fromLastError(rc) }
-        defer { rvault_string_free(code2); rvault_string_free(sas) }
-        // `st` was written through an inout-capturing closure above, so
-        // (same reasoning as `Vault.makeVault`) box it in the `@unchecked
-        // Sendable` wrapper before crossing into the actor-isolated
-        // initializer.
-        let box = RvaultVaultHandleBox(ptr: st)
-        return PairJoin(state: box.ptr, code2: String(cString: code2), sas: String(cString: sas))
+    init(state: OpaquePointer, code1: String, vault: Vault) {
+        self.state = state
+        self.code1 = code1
+        self.vault = vault
     }
 
-    /// Throws (rather than dereferencing the freed state) once `finish` has
-    /// consumed this instance — see the type doc comment.
-    public func recomputeSAS() throws -> String {
-        guard !consumed else {
-            throw RvaultError.decoding("pairing state already used — restart the pairing ceremony")
+    /// Polls once for B's join. Returns the words when B has joined, nil
+    /// while waiting. Throws `isPairingRefused` if the ceremony was burned.
+    public func pollJoin() async throws -> PairingWords? {
+        guard let v = vault else { throw RvaultError.decoding("vault gone") }
+        do {
+            let (sas, j) = try await v.pairPollJoin(state: state)
+            // Keep the FIRST join, as the core does: never replace or free
+            // it here, because approve() may hold the pointer across its
+            // await. A later join handle is freed at once; the first is
+            // freed only in deinit.
+            let kept = lock.withLock { () -> Bool in
+                if join == nil { join = j.ptr; return true }
+                return false
+            }
+            if !kept { rvault_pair_join_free(j.ptr) }
+            return PairingWords(sas)
+        } catch let e as RvaultError where e.isPairingWaiting {
+            return nil
         }
-        return try withOutString { out in rvault_pair_join_sas(state, out) }
     }
 
-    /// CONSUMES self. Returns the new Vault + a non-fatal sync note ("" on
-    /// clean). A second call on an already-consumed instance throws instead
-    /// of re-passing the freed handle into `rvault_pair_finish` — see the
-    /// type doc comment for why that matters.
-    public func finish(path: URL, masterPassword pw: [UInt8]) async throws -> (Vault, String) {
+    /// The person confirmed the words match. Returns true once B's signed
+    /// match verified and the key is deposited, false while B hasn't tapped
+    /// Match yet (call again on a timer).
+    public func approve() async throws -> Bool {
+        guard let v = vault else { throw RvaultError.decoding("vault gone") }
+        let j = lock.withLock { join }
+        guard let j else { throw RvaultError.decoding("no join to approve") }
+        do {
+            try await v.pairApprove(state: state, join: RvaultVaultHandleBox(ptr: j))
+            return true
+        } catch let e as RvaultError where e.isPairingWaiting {
+            return false
+        }
+    }
+
+    /// Burns the ceremony (Don't match, sheet closed, app backgrounded).
+    /// Safe to call more than once, and a no-op once pairing completed.
+    /// Tombstones the code on the server (best effort; the TTL sweeps the
+    /// rest).
+    public func cancel() async {
+        guard let v = vault else { return }
+        await v.pairCancelInvite(state: state)
+    }
+
+    deinit {
+        if let join { rvault_pair_join_free(join) }
+        rvault_pair_invite_state_free(state)
+    }
+}
+
+/// Device B's side: join with the scanned `code1` (gets the words), confirm
+/// Match, then `finish` to create the vault from A's deposit. `finish`
+/// borrows the join state (a WAITING result keeps it valid for the retry);
+/// it's freed after a successful finish, or in deinit otherwise.
+public actor PairJoin {
+    private nonisolated(unsafe) let state: OpaquePointer
+    public nonisolated let words: PairingWords
+    private var consumed = false
+    private init(state: OpaquePointer, words: PairingWords) { self.state = state; self.words = words }
+
+    /// Joins device A's ceremony. The FFI call blocks while it waits for A's
+    /// reveal (A publishes it when it polls), so it runs off the calling
+    /// actor: the UI stays responsive while the other device catches up.
+    public static func join(code1: String) async throws -> PairJoin {
+        let result: (rc: Int32, box: RvaultVaultHandleBox?, sas: String?) = await Task.detached {
+            var sas: UnsafeMutablePointer<CChar>? = nil
+            var st: OpaquePointer? = nil
+            let rc = rvault_pair_join(code1, &sas, &st)
+            defer { if let sas { rvault_string_free(sas) } }
+            return (rc, st.map { RvaultVaultHandleBox(ptr: $0) }, sas.map { String(cString: $0) })
+        }.value
+        guard result.rc == 0, let box = result.box, let sas = result.sas else {
+            if let box = result.box { rvault_pair_join_state_free(box.ptr) }
+            throw RvaultError.fromLastError(result.rc)
+        }
+        return PairJoin(state: box.ptr, words: PairingWords(sas))
+    }
+
+    /// The person tapped Match: signs and posts B's match confirmation.
+    public func confirmMatch() throws {
+        guard !consumed else { throw RvaultError.decoding("pairing state already used — restart the pairing ceremony") }
+        let rc = rvault_pair_confirm_match(state)
+        guard rc == 0 else { throw RvaultError.fromLastError(rc) }
+    }
+
+    /// Burns the ceremony from B's side (Don't match, screen closed, app
+    /// backgrounded). Safe to call more than once; a no-op after `finish`.
+    public func cancel() {
+        guard !consumed else { return }
+        _ = rvault_pair_cancel_join(state)
+    }
+
+    /// Finishes once device A has deposited. Returns nil while A hasn't yet
+    /// (call again on a timer: the state stays valid). On success returns
+    /// the new Vault + a non-fatal sync note ("" on clean) and frees the
+    /// state, so a second call throws the reuse guard.
+    public func finish(path: URL, masterPassword pw: [UInt8]) async throws -> (Vault, String)? {
         guard !consumed else {
             throw RvaultError.decoding("pairing state already used — restart the pairing ceremony")
         }
         let result = Self.callFinish(path: path.path, pw: pw, state: state)
-        // Per the C-ABI contract: st is consumed on EVERY return except -1/-2.
-        if result.rc != -1 && result.rc != -2 { consumed = true }
+        if result.rc == RvaultCode.pairingWaiting { return nil }
         guard result.rc == 0, let box = result.vaultBox else {
             throw RvaultError.fromLastError(result.rc)
         }
+        consumed = true
+        rvault_pair_join_state_free(state)
         return (Vault(consuming: box.ptr), result.note ?? "")
     }
 
-    /// The raw FFI call, factored into a `nonisolated` (`static`) helper so
-    /// the inout-capturing `withPasswordBytes` closure runs in plain
-    /// synchronous, non-actor-isolated context — mirrors `Vault.makeVault`'s
-    /// identical shape, which needs the same treatment for the same reason.
-    /// Returns only Sendable-safe values (the raw vault handle boxed, the
-    /// sync note already decoded to a Swift `String` and its C buffer
-    /// already freed) so the caller (actor-isolated `finish`) never touches
-    /// a non-Sendable value produced across that boundary.
     private static func callFinish(
         path: String, pw: [UInt8], state: OpaquePointer
     ) -> (rc: Int32, vaultBox: RvaultVaultHandleBox?, note: String?) {

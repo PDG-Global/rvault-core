@@ -14,8 +14,6 @@ Cargo.lock.orig
 .idea/
 *.swp
 
-# Superpowers SDD scratch (ledger, briefs, review packages)
-.superpowers/
 
 # macOS/iOS apps (apps/) — generated project, xcframework, build artifacts
 apps/**/*.xcodeproj

@@ -10,6 +10,7 @@
 //! signature as an opaque blob.
 pub mod app;
 pub mod config;
+pub mod epoch;
 pub mod ratelimit;
 pub mod store;
 pub mod tls;

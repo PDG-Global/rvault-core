@@ -90,98 +90,82 @@ private struct CreateVaultView: View {
             do {
                 try await session.create(masterPassword: pw)
             } catch {
-                errorMessage = "Couldn't create vault (\(error))."
+                errorMessage = "Couldn't create the vault. Try again."
             }
         }
     }
 }
 
-/// Device B's "pair-in" flow: enter the invite code (code1) shown by device
-/// A, verify the Short Authentication String out-of-band against the other
-/// device's screen, then pick a local master password to finish the
-/// ceremony and materialize a new vault seeded from the pairing.
+/// Device B's "pair-in" flow (R6, spec §6.5). A Mac can't scan, so paste
+/// the code device A shows under "Can't scan? Show the code", wait for A,
+/// compare the four words with A's screen, click Match, then choose this
+/// device's master password. The ceremony state lives in RvaultKit's
+/// `PairInModel`, which cancels (burns) on every mid-ceremony exit: Cancel,
+/// Don't Match, or leaving this screen.
 private struct PairInView: View {
     var session: VaultSession
 
-    private enum Step {
-        case enterCode1
-        case confirmSAS(join: PairJoin, sas: String)
-        case enterPassword(join: PairJoin)
-    }
-
-    @State private var step: Step = .enterCode1
+    @State private var model = PairInModel()
     @State private var code1 = ""
-    @State private var errorMessage: String?
-    @State private var isWorking = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            switch step {
-            case .enterCode1:
-                Text("Enter the pairing code shown on your other device.")
+            switch model.step {
+            case .enterCode, .done:
+                Text("On your other device, choose Add a Device, then Can't scan? Show the code. Paste or type that code here.")
                     .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 TextField("Pairing code", text: $code1)
                     .textFieldStyle(.roundedBorder)
-                    .disabled(isWorking)
-                    .onSubmit { joinWithCode1() }
+                    .onSubmit { start() }
                 HStack {
                     Spacer()
-                    Button("Continue") { joinWithCode1() }
+                    Button("Continue") { start() }
                         .keyboardShortcut(.defaultAction)
-                        .disabled(isWorking || code1.isEmpty)
+                        .disabled(code1.isEmpty)
                 }
 
-            case .confirmSAS(let join, let sas):
-                // Device B must relay this code2 back to device A (the inviter),
-                // which needs it to compute the SAS and approve the pairing.
-                // Without surfacing it here the ceremony cannot complete.
-                Text("Enter this code on your other device").font(.subheadline)
-                Text(join.code2)
-                    .font(.system(.body, design: .monospaced))
-                    .textSelection(.enabled)
-                Text("Type this code into the device that showed you the pairing code above.")
-                    .font(.caption).foregroundStyle(.secondary)
-                Divider()
-                Text("Compare this code with the other device").font(.subheadline)
-                Text(sas)
-                    .font(.system(.title2, design: .monospaced))
-                    .textSelection(.enabled)
-                Text("Only continue if the codes match exactly on both devices.")
-                    .font(.caption).foregroundStyle(.secondary)
+            case .joining:
+                Label("Waiting for the other device…", systemImage: "hourglass")
+                    .font(.callout).foregroundStyle(.secondary)
                 HStack {
-                    Button("Cancel", role: .cancel) {
-                        step = .enterCode1
-                        code1 = ""
-                    }
                     Spacer()
-                    Button("Codes Match") { step = .enterPassword(join: join) }
-                        .keyboardShortcut(.defaultAction)
+                    Button("Cancel", role: .cancel) { model.cancel() }
                 }
 
-            case .enterPassword(let join):
-                PairInPasswordView(session: session, join: join) { errorMessage = $0 }
+            case .compare(let join):
+                Text("Do these words match the other device?").font(.callout.bold())
+                Text(PairingCopy.compareHint)
+                    .font(.caption).foregroundStyle(.secondary)
+                PairingWordsView(words: join.words)
+                HStack {
+                    Button("Don't Match", role: .destructive) { model.cancel(message: PairingCopy.dontMatch) }
+                    Spacer()
+                    Button("Match") { model.confirmMatch() }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(model.isWorking)
+                }
+
+            case .matched(let join):
+                PairInPasswordView(session: session, join: join, model: model)
+                HStack {
+                    Button("Cancel", role: .cancel) { model.cancel() }
+                    Spacer()
+                }
             }
 
-            if let errorMessage {
+            if let errorMessage = model.errorMessage {
                 Text(errorMessage).font(.caption).foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
+        .onDisappear { model.cancel() }
     }
 
-    private func joinWithCode1() {
-        errorMessage = nil
-        isWorking = true
+    private func start() {
         let code = code1
-        Task {
-            defer { isWorking = false }
-            do {
-                let join = try PairJoin.join(code1: code)
-                let sas = try await join.recomputeSAS()
-                step = .confirmSAS(join: join, sas: sas)
-            } catch {
-                errorMessage = "Couldn't join pairing (\(error))."
-            }
-        }
+        code1 = ""
+        model.join(code: code)
     }
 }
 
@@ -190,11 +174,12 @@ private struct PairInView: View {
 private struct PairInPasswordView: View {
     var session: VaultSession
     let join: PairJoin
-    var onError: (String) -> Void
+    var model: PairInModel
 
     @State private var password = ""
     @State private var confirm = ""
     @State private var isWorking = false
+    @State private var localError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -213,18 +198,22 @@ private struct PairInPasswordView: View {
                     .keyboardShortcut(.defaultAction)
                     .disabled(isWorking || password.isEmpty || password != confirm)
             }
+            if let localError {
+                Text(localError).font(.caption).foregroundStyle(.red)
+            }
         }
     }
 
     private func finish() {
         guard password == confirm else {
-            onError("The passwords don't match.")
+            localError = "The passwords don't match."
             return
         }
         guard PasswordPolicy.isLongEnough(password) else {
-            onError("Use at least 12 characters.")
+            localError = "Use at least 12 characters."
             return
         }
+        localError = nil
         isWorking = true
         let entered = password
         Task {
@@ -236,8 +225,9 @@ private struct PairInPasswordView: View {
                 // main item UI exists (Task 5) — finishing pairing already
                 // transitions `session.state` to `.unlocked` here.
                 _ = try await session.finishPairing(join, masterPassword: pw)
+                model.finished()
             } catch {
-                onError("Couldn't finish pairing (\(error)).")
+                model.finishFailed("Couldn't finish pairing. Start again on both devices.")
             }
         }
     }

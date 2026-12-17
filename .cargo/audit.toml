@@ -13,4 +13,16 @@ ignore = [
     # all) prints nothing. Revisit if HTTP/3 is ever enabled.
     "RUSTSEC-2026-0523",
     "RUSTSEC-2026-0538",
+    # RUSTSEC-2026-0620 (curve25519-dalek 4.1.3): the arithmetic bug is only in
+    # the AVX-512 backend, which for 4.x is compiled solely on nightly
+    # toolchains and only runs on avx512ifma/avx512vl CPUs. Every build path is
+    # stable (CI dtolnay/rust-toolchain@stable, build-apple.sh and the server
+    # build use this Mac's stable default), and nothing sets RUSTFLAGS,
+    # target-cpu or the curve25519_dalek_backend cfg. x25519-dalek is not
+    # affected; the ed25519 worst case is a valid signature rejected, so it
+    # fails closed. A CI guard in audit.yml fails any change that sets
+    # target-cpu or the backend cfg. Revisit if a nightly build is ever used,
+    # if RUSTFLAGS/.cargo/config* ever sets target-cpu or the backend cfg, or
+    # when the ed25519-dalek 3 / curve25519-dalek >=5.1 upgrade lands.
+    "RUSTSEC-2026-0620",
 ]

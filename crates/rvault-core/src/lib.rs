@@ -35,6 +35,7 @@ pub mod control;
 pub mod epoch;
 
 pub mod epoch_flow;
+pub mod epoch_label;
 pub use keyring::Keyring;
 mod device;
 pub mod vault;
@@ -50,6 +51,7 @@ pub use sync::SyncReport;
 pub mod pair;
 pub mod ratchet_session;
 pub mod tombstone;
+pub mod wordlist;
 pub use pair::{
     PairingInvite, PairingInviteState, PairingJoin, PairingJoinState, SealedPairingInviteState,
     SealedPairingJoinState,

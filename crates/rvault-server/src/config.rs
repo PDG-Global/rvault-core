@@ -96,6 +96,23 @@ pub struct PairingConfig {
     pub max_pending_per_bucket: u32,
 }
 
+/// R6 pairbox (spec §6.5): the token-keyed pairing mailbox's global cap.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct PairboxConfig {
+    /// Maximum simultaneously-live (non-expired) pairbox slots across the
+    /// whole server. The mailbox is token-keyed and unauthenticated at the
+    /// bucket level, so this global cap (plus the per-IP rate limit) is the
+    /// disk-abuse bound; further writes are rejected 429.
+    pub max_slots: u32,
+}
+
+impl Default for PairboxConfig {
+    fn default() -> Self {
+        PairboxConfig { max_slots: 4096 }
+    }
+}
+
 /// Per-bucket record-storage caps, bounding disk growth from an authorized
 /// device flooding `PUT /v1/bucket/{cap}/records/{item_id}` (see
 /// `rvault_server::store::BlobStore::put_record_checked`'s enforcement).
@@ -289,6 +306,7 @@ pub struct Config {
     pub tls: TlsConfig,
     pub rate_limit: RateLimitConfig,
     pub pairing: PairingConfig,
+    pub pairbox: PairboxConfig,
     pub limits: LimitsConfig,
     pub queue: QueueConfig,
 }
@@ -354,6 +372,7 @@ impl Config {
             tls,
             rate_limit,
             pairing,
+            pairbox: PairboxConfig::default(),
             limits,
             queue,
         };

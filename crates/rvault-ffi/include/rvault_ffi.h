@@ -40,6 +40,33 @@
 
 #define RVAULT_ERR_WEAK_PASSWORD -13
 
+// The item is a sealed delete marker — the screen says "already deleted".
+#define RVAULT_ERR_DELETED -16
+
+// The server rate-limited the request; the next sync retries.
+#define RVAULT_ERR_RATE_LIMITED -17
+
+// Not a failure: the other device hasn't posted the awaited pairbox slot
+// yet (B's join / match confirmation). The app re-polls on a timer.
+#define RVAULT_ERR_PAIRING_WAITING -18
+
+// The pairing ceremony aborted with a real failure (commitment
+// mismatch, malformed slot, crossed transcript) — not transient.
+#define RVAULT_ERR_PAIRING -19
+
+// The pairing code was BURNED (a Don't match, a commitment mismatch, or
+// a cancel on either side) — the ceremony is dead; start a new invite
+// (R6 review — typed, never string-matched).
+#define RVAULT_ERR_PAIRING_BURNED -20
+
+// A conflicting write arrived for this pairing code — the clearest sign
+// of interception; abort and start a new invite (R6 review).
+#define RVAULT_ERR_PAIRING_CONFLICT -21
+
+// Only an admin device may pair new devices into this vault (R1
+// post-genesis; R6 review — typed, never string-matched).
+#define RVAULT_ERR_NOT_ADMIN -22
+
 // Another writer changed the vault after this handle loaded it; the caller
 // must reopen. Distinct from `RVAULT_ERR_STORAGE` so apps don't match text.
 #define RVAULT_ERR_VAULT_CHANGED -14
@@ -54,11 +81,19 @@
 // [`rvault_pair_invite_state_free`].
 typedef struct RvaultPairInviteState RvaultPairInviteState;
 
+// Opaque device-B join handle, live between [`rvault_pair_poll_join`] (A's
+// side) and [`rvault_pair_approve`]. Carries only B's public join values
+// (no secrets). Free with [`rvault_pair_join_free`].
+typedef struct RvaultPairJoin RvaultPairJoin;
+
 // Opaque device-B pairing state handle, live between [`rvault_pair_join`] and
 // [`rvault_pair_finish`]. Newtype over `PairingJoinState` (holds B's identity
-// key + the X3DH shared secret, which zeroize on drop). Freed with
-// [`rvault_pair_join_state_free`] — but note [`rvault_pair_finish`] CONSUMES
-// this handle, so it must NOT be freed after a successful finish.
+// key + the X3DH shared secret, which zeroize on drop). R6 (Victoria's
+// WAITING semantics): [`rvault_pair_finish`] BORROWS this handle and never
+// consumes it — a WAITING result keeps it valid for the retry, and after a
+// successful finish the caller frees it with [`rvault_pair_join_state_free`].
+// [`rvault_pair_cancel_join`] is safe any time before the free (a no-op
+// after success).
 typedef struct RvaultPairJoinState RvaultPairJoinState;
 
 // Opaque vault handle. C sees an incomplete type; only this crate dereferences
@@ -211,6 +246,27 @@ const char *rvault_last_error(void);
 // a writable `*mut *mut c_char`.
 int32_t rvault_add_login(struct RvaultVault *v, const char *login_json, char **out_id);
 
+// Update a login in place (same id, version + 1). `login_json` is the same
+// shape as `rvault_add_login`; every field is replaced — a missing or null
+// `totp`/`url`/`notes` CLEARS the field. A concurrent edit on another
+// device is detected on the next sync and kept as a recoverable conflict
+// copy; nothing is silently dropped. Returns 0 on success, or a negative
+// `RVAULT_ERR_*` (`RVAULT_ERR_CONTROL_TAMPERED` in the integrity state,
+// `RVAULT_ERR_DELETED` for an already-deleted item).
+//
+// # Safety
+// `v` a live handle; `id` and `login_json` NUL-terminated C strings.
+int32_t rvault_update_login(struct RvaultVault *v, const char *id, const char *login_json);
+
+// Delete an item: a sealed delete marker at version + 1 that syncs like
+// any record — peers converge on the delete and a stale record can never
+// resurrect the item. Returns 0 on success, or a negative `RVAULT_ERR_*`
+// (`RVAULT_ERR_DELETED` when the item was already deleted).
+//
+// # Safety
+// `v` a live handle; `id` a NUL-terminated C string.
+int32_t rvault_delete_item(struct RvaultVault *v, const char *id);
+
 // Fetch one item by `id` as a full JSON object (incl. secrets), written to
 // `*out_json` (caller frees with `rvault_string_free`).
 //
@@ -222,7 +278,7 @@ int32_t rvault_get(struct RvaultVault *v, const char *id, char **out_json);
 // `Tampered`. The apps read this at unlock so the "vault changed outside
 // rvault" screen can appear immediately, not only after a refused sync;
 // any `-15` from an operation carries the same meaning. A `Tampered`
-// vault is read and export only (rvault-core #22/#23).
+// vault is read and export only (rvault-core).
 //
 // # Safety
 // `v` a live handle.
@@ -285,29 +341,41 @@ int32_t rvault_pair_invite(struct RvaultVault *v,
                            char **out_code1,
                            struct RvaultPairInviteState **out_state);
 
-// Device A: compute A's SAS for B's returned join code (`code2`), written to
-// `*out_sas` (caller frees with `rvault_string_free`). Borrows `st`. The SAS
-// is the pairing integrity check — the caller must display it for the user to
-// compare against B's before approving.
+// Device A: poll ONCE for B's join (R6 — the join arrives through the
+// pairbox, not as a typed code2). While B hasn't joined yet, returns
+// [`RVAULT_ERR_PAIRING_WAITING`] (the app polls on a timer). On success
+// writes A's four SAS words (space-joined) to `*out_sas` (caller frees
+// with `rvault_string_free`) and an owned join handle to `*out_join` for
+// [`rvault_pair_approve`]. Borrows `st`.
 //
 // # Safety
-// `v` a live handle; `st` a live invite-state handle; `code2` a NUL-terminated
-// C string; `out_sas` writable.
-int32_t rvault_pair_sas(struct RvaultVault *v,
-                        struct RvaultPairInviteState *st,
-                        const char *code2,
-                        char **out_sas);
+// `v` a live handle; `st` a live invite-state handle; `out_sas` and
+// `out_join` writable.
+int32_t rvault_pair_poll_join(struct RvaultVault *v,
+                              struct RvaultPairInviteState *st,
+                              char **out_sas,
+                              struct RvaultPairJoin **out_join);
 
-// Device A: commit the pairing — authorize B into the bucket and deposit the
-// X3DH-encrypted vault key (hits the server internally). Borrows `st`. Only
-// call after the user confirmed A's and B's SAS match.
+// Free a device-B join handle. A null pointer is a no-op.
 //
 // # Safety
-// `v` a live handle; `st` a live invite-state handle; `code2` a NUL-terminated
-// C string.
+// `j` must be null or a join handle previously returned by
+// [`rvault_pair_poll_join`] and not yet freed.
+void rvault_pair_join_free(struct RvaultPairJoin *j);
+
+// Device A: commit the pairing — requires B's signed match confirmation
+// (returns [`RVAULT_ERR_PAIRING_WAITING`] until B taps Match; the app
+// re-polls), then authorizes B (device-chain op pre-genesis, epoch
+// post-genesis) and deposits the X3DH-encrypted vault key + capability
+// into the pairbox. Borrows `st` and `j`. Only call after the user
+// confirmed A's and B's words match.
+//
+// # Safety
+// `v` a live handle; `st` a live invite-state handle; `j` a live join
+// handle from [`rvault_pair_poll_join`].
 int32_t rvault_pair_approve(struct RvaultVault *v,
                             struct RvaultPairInviteState *st,
-                            const char *code2);
+                            struct RvaultPairJoin *j);
 
 // Free a device-A pairing-invite state handle. A null pointer is a no-op.
 //
@@ -316,19 +384,34 @@ int32_t rvault_pair_approve(struct RvaultVault *v,
 // library and not yet freed. Double-free is undefined behaviour.
 void rvault_pair_invite_state_free(struct RvaultPairInviteState *st);
 
-// Device B: join a pairing invite (`code1`). On success writes the base32
-// join code (`code2`) to `*out_code2`, B's 6-digit SAS to `*out_sas` (both C
-// strings freed with `rvault_string_free`), and an owned join-state handle to
-// `*out_state`. No vault exists yet. The join-state handle is later CONSUMED
-// by `rvault_pair_finish`.
+// Device A: burn the ceremony — Don't match, a closed sheet, or the app
+// backgrounding mid-ceremony (R6 review, Victoria's screen rules). The
+// delete tombstones the code server-side; idempotent; a no-op once the
+// deposit was committed. Best effort: a burn that can't reach the server
+// is still burned locally (the TTL sweeps the rest).
+int32_t rvault_pair_cancel_invite(struct RvaultVault *v, struct RvaultPairInviteState *st);
+
+// Device B: join a pairing invite (`code1`). On success writes the four
+// SAS words to `*out_sas` (a C string freed with `rvault_string_free`) and
+// an owned join-state handle to `*out_state`. No vault exists yet. R6
+// (Victoria's screens): there is NO code2 — the four words are the whole
+// human verification; the screen shows them with Match / Don't match
+// only. The state handle is NOT consumed by `rvault_pair_finish` (a
+// WAITING result keeps it valid for the retry); it is freed with
+// `rvault_pair_join_state_free` after a successful finish, or passed to
+// `rvault_pair_cancel_join` to burn the ceremony.
 //
 // # Safety
 // `code1` a NUL-terminated C string; `out_code2`, `out_sas` writable
 // `*mut *mut c_char`; `out_state` a writable `*mut *mut RvaultPairJoinState`.
-int32_t rvault_pair_join(const char *code1,
-                         char **out_code2,
-                         char **out_sas,
-                         struct RvaultPairJoinState **out_state);
+int32_t rvault_pair_join(const char *code1, char **out_sas, struct RvaultPairJoinState **out_state);
+
+// Device B: the Match tap — signs and posts the match confirmation
+// (R6: A refuses to deposit until this verifies). Borrows `st`.
+//
+// # Safety
+// `st` a live join-state handle.
+int32_t rvault_pair_confirm_match(struct RvaultPairJoinState *st);
 
 // Device B: re-display the SAS from a join-state handle (recomputed, not
 // stored), written to `*out_sas` (caller frees with `rvault_string_free`).
@@ -338,22 +421,21 @@ int32_t rvault_pair_join(const char *code1,
 // `st` a live join-state handle; `out_sas` writable.
 int32_t rvault_pair_join_sas(struct RvaultPairJoinState *st, char **out_sas);
 
-// Device B: finish the pairing. **CONSUMES the join-state handle `st`** —
-// moves the inner state by value into core, which creates the vault at `path`
-// (wrapped under the master password `(pw, pw_len)`) and bootstrap-syncs. On
-// `RVAULT_OK`, writes an owned vault handle to `*out_vault` and a sync note to
+// Device B: finish the pairing — creates the vault at `path` (wrapped under
+// the master password `(pw, pw_len)`) and bootstrap-syncs. On `RVAULT_OK`,
+// writes an owned vault handle to `*out_vault` and a sync note to
 // `*out_sync_note` (`""` if the bootstrap sync succeeded, else the non-fatal
 // sync error string — pairing still succeeded).
 //
-// ## Ownership of `st` (partitioned precisely by return value)
-// Every argument is validated BEFORE `st` is touched, so the handle is left
-// OWNED BY THE CALLER (who MUST free it with `rvault_pair_join_state_free`)
-// ONLY when this function returns `RVAULT_ERR_NULL_ARG` or `RVAULT_ERR_UTF8`
-// (validation failed before the state was consumed). For EVERY OTHER return
-// value — including `RVAULT_OK`, `RVAULT_ERR_PANIC`, and all core error codes
-// (`RVAULT_ERR_SYNC`, `RVAULT_ERR_CRYPTO`, ...) — the state handle HAS BEEN
-// CONSUMED (moved into core and freed) and MUST NOT be freed again; doing so
-// is a double-free of the box holding the X3DH shared secret.
+// ## Ownership of `st` (R6 — the borrowing contract, Victoria's WAITING
+// semantics)
+// The join-state handle is BORROWED, never consumed. On
+// `RVAULT_ERR_PAIRING_WAITING` (A has not deposited yet) the state stays
+// valid and this function MUST be re-called on a timer. On `RVAULT_OK` the
+// ceremony is complete: the caller frees the handle with
+// `rvault_pair_join_state_free`. On every other return the handle likewise
+// stays owned by the caller. `rvault_pair_cancel_join` is safe any time
+// before the free — after a successful finish it is a no-op.
 //
 // # Safety
 // `path` a NUL-terminated C string; `pw` points to `pw_len` readable bytes;
@@ -374,6 +456,11 @@ int32_t rvault_pair_finish(const char *path,
 // `st` must be null or a join-state handle previously returned by this library
 // and not yet freed or consumed. Double-free is undefined behaviour.
 void rvault_pair_join_state_free(struct RvaultPairJoinState *st);
+
+// Device B: burn the ceremony — Don't match, a closed sheet, or the app
+// backgrounding mid-ceremony. Same tombstone semantics as A's cancel;
+// idempotent; a no-op once the deposit was fetched (a successful finish).
+int32_t rvault_pair_cancel_join(struct RvaultPairJoinState *st);
 
 // List the devices this vault can independently verify are authorized on its
 // bucket, written to `*out_json` (caller frees with `rvault_string_free`) as

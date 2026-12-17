@@ -26,6 +26,26 @@ pub const RVAULT_ERR_IO: i32 = -10;
 pub const RVAULT_ERR_SYNC: i32 = -11;
 pub const RVAULT_ERR_EXPORT: i32 = -12;
 pub const RVAULT_ERR_WEAK_PASSWORD: i32 = -13;
+/// The item is a sealed delete marker — the screen says "already deleted".
+pub const RVAULT_ERR_DELETED: i32 = -16;
+/// The server rate-limited the request; the next sync retries.
+pub const RVAULT_ERR_RATE_LIMITED: i32 = -17;
+/// Not a failure: the other device hasn't posted the awaited pairbox slot
+/// yet (B's join / match confirmation). The app re-polls on a timer.
+pub const RVAULT_ERR_PAIRING_WAITING: i32 = -18;
+/// The pairing ceremony aborted with a real failure (commitment
+/// mismatch, malformed slot, crossed transcript) — not transient.
+pub const RVAULT_ERR_PAIRING: i32 = -19;
+/// The pairing code was BURNED (a Don't match, a commitment mismatch, or
+/// a cancel on either side) — the ceremony is dead; start a new invite
+/// (R6 review — typed, never string-matched).
+pub const RVAULT_ERR_PAIRING_BURNED: i32 = -20;
+/// A conflicting write arrived for this pairing code — the clearest sign
+/// of interception; abort and start a new invite (R6 review).
+pub const RVAULT_ERR_PAIRING_CONFLICT: i32 = -21;
+/// Only an admin device may pair new devices into this vault (R1
+/// post-genesis; R6 review — typed, never string-matched).
+pub const RVAULT_ERR_NOT_ADMIN: i32 = -22;
 /// Another writer changed the vault after this handle loaded it; the caller
 /// must reopen. Distinct from `RVAULT_ERR_STORAGE` so apps don't match text.
 pub const RVAULT_ERR_VAULT_CHANGED: i32 = -14;
@@ -75,6 +95,13 @@ pub fn code_of(e: &Error) -> i32 {
         Error::Export(_) => RVAULT_ERR_EXPORT,
         Error::WeakPassword(_) => RVAULT_ERR_WEAK_PASSWORD,
         Error::ControlTampered => RVAULT_ERR_CONTROL_TAMPERED,
+        Error::Deleted(_) => RVAULT_ERR_DELETED,
+        Error::RateLimited => RVAULT_ERR_RATE_LIMITED,
+        Error::PairingWaiting => RVAULT_ERR_PAIRING_WAITING,
+        Error::Pairing(_) => RVAULT_ERR_PAIRING,
+        Error::PairingBurned => RVAULT_ERR_PAIRING_BURNED,
+        Error::PairingConflict => RVAULT_ERR_PAIRING_CONFLICT,
+        Error::NotAdmin(_) => RVAULT_ERR_NOT_ADMIN,
     }
 }
 
@@ -83,6 +110,41 @@ pub fn code_of(e: &Error) -> i32 {
 pub fn fail(e: &Error) -> i32 {
     set_last_error(e);
     code_of(e)
+}
+
+#[cfg(test)]
+mod code_tests {
+    use super::*;
+
+    /// R6 (Thomas's review): each failure KIND carries its own code — the
+    /// app matches on codes, never on strings.
+    #[test]
+    fn the_r6_pairing_failure_kinds_have_distinct_codes() {
+        assert_eq!(code_of(&Error::PairingWaiting), RVAULT_ERR_PAIRING_WAITING);
+        assert_eq!(code_of(&Error::PairingBurned), RVAULT_ERR_PAIRING_BURNED);
+        assert_eq!(
+            code_of(&Error::PairingConflict),
+            RVAULT_ERR_PAIRING_CONFLICT
+        );
+        assert_eq!(
+            code_of(&Error::NotAdmin("pair new devices".into())),
+            RVAULT_ERR_NOT_ADMIN
+        );
+        assert_eq!(code_of(&Error::Pairing("x".into())), RVAULT_ERR_PAIRING);
+        // All five pairwise distinct.
+        let codes = [
+            RVAULT_ERR_PAIRING_WAITING,
+            RVAULT_ERR_PAIRING,
+            RVAULT_ERR_PAIRING_BURNED,
+            RVAULT_ERR_PAIRING_CONFLICT,
+            RVAULT_ERR_NOT_ADMIN,
+        ];
+        for i in 0..codes.len() {
+            for j in (i + 1)..codes.len() {
+                assert_ne!(codes[i], codes[j]);
+            }
+        }
+    }
 }
 
 /// Format the detail message carried by a thrown `RvaultException` on the
@@ -120,6 +182,40 @@ mod tests {
         assert_eq!(
             jni_exception_message(RVAULT_ERR_SYNC, "http://host:0 unreachable"),
             "-11:http://host:0 unreachable"
+        );
+    }
+
+    #[test]
+    fn every_error_code_is_distinct() {
+        // Victoria: a code collision mapped "already deleted" onto the
+        // tamper screen (RVAULT_ERR_DELETED briefly shared -15 with
+        // RVAULT_ERR_CONTROL_TAMPERED). Pin distinctness for every code.
+        let codes = [
+            RVAULT_ERR_NULL_ARG,
+            RVAULT_ERR_UTF8,
+            RVAULT_ERR_PANIC,
+            RVAULT_ERR_BAD_PASSWORD,
+            RVAULT_ERR_NOT_FOUND,
+            RVAULT_ERR_UNKNOWN_KEY,
+            RVAULT_ERR_STORAGE,
+            RVAULT_ERR_CRYPTO,
+            RVAULT_ERR_SERDE,
+            RVAULT_ERR_IO,
+            RVAULT_ERR_SYNC,
+            RVAULT_ERR_EXPORT,
+            RVAULT_ERR_WEAK_PASSWORD,
+            RVAULT_ERR_VAULT_CHANGED,
+            RVAULT_ERR_CONTROL_TAMPERED,
+            RVAULT_ERR_DELETED,
+            RVAULT_ERR_RATE_LIMITED,
+        ];
+        let mut sorted = codes.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(
+            sorted.len(),
+            codes.len(),
+            "every RVAULT_ERR_* must be distinct"
         );
     }
 }

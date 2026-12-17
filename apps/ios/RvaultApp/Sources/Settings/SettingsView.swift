@@ -22,62 +22,41 @@ struct SettingsView: View {
     @State private var errorMessage: String?
     @State private var syncStatus: String?
     @State private var isSyncing = false
+    @State private var syncDetail: String?
+    @State private var lastSyncOK: Bool?
     @State private var path: [VaultScreen] = []
 
-    private enum VaultScreen: Hashable { case export, changePassword }
+    private enum VaultScreen: Hashable { case sync, export, changePassword }
 
     var body: some View {
         NavigationStack(path: $path) {
             Form {
-                Section("Sync Server") {
-                    TextField("Server URL", text: $serverURL, prompt: Text("https://sync.example.com"))
-                        .textFieldStyle(.roundedBorder)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-                        .onChange(of: serverURL) { _, new in
-                            session.touch()
-                            AppSettings.serverURL = new
-                        }
-
-                    HStack {
-                        Button("Sync Now") { syncNow() }
-                            .disabled(isSyncing || serverURL.trimmingCharacters(in: .whitespaces).isEmpty)
-                        if isSyncing {
-                            ProgressView().controlSize(.small)
-                        }
-                    }
-                    if let syncStatus {
-                        Text(syncStatus).font(.caption).foregroundStyle(.secondary)
+                Section {
+                    NavigationLink(value: VaultScreen.sync) {
+                        LabeledContent("Sync", value: syncSummary)
                     }
                 }
 
-                Section("Auto-Lock") {
-                    Stepper(
-                        value: Binding(
-                            get: { session.autoLockSeconds },
-                            set: { session.autoLockSeconds = $0; session.touch() }
-                        ),
-                        in: 30...3600,
-                        step: 30
-                    ) {
-                        Text("Lock after \(Int(session.autoLockSeconds)) seconds idle")
+                Section {
+                    Picker("Auto-Lock", selection: Binding(
+                        get: { session.autoLockSeconds },
+                        set: { session.autoLockSeconds = $0; session.touch() }
+                    )) {
+                        ForEach(Self.options(Self.autoLockChoices, current: session.autoLockSeconds), id: \.self) {
+                            Text(Self.duration($0)).tag($0)
+                        }
                     }
-                }
-
-                Section("Clipboard") {
-                    Stepper(value: $clipboardClearSeconds, in: 5...300, step: 5) {
-                        Text("Clear copied passwords after \(Int(clipboardClearSeconds)) seconds")
+                    Picker("Clear Clipboard", selection: $clipboardClearSeconds) {
+                        ForEach(Self.options(Self.clipboardChoices, current: clipboardClearSeconds), id: \.self) {
+                            Text(Self.duration($0)).tag($0)
+                        }
                     }
                     .onChange(of: clipboardClearSeconds) { _, new in
                         session.touch()
                         AppSettings.clipboardClearSeconds = new
                     }
-                }
-
-                Section("Face ID") {
                     Toggle(
-                        "Use Face ID to unlock",
+                        "Face ID",
                         isOn: Binding(
                             get: { useFaceID },
                             set: { newValue in
@@ -90,8 +69,13 @@ struct SettingsView: View {
                             }
                         )
                     )
+                } header: {
+                    Text("Security")
+                } footer: {
                     if let errorMessage {
-                        Text(errorMessage).font(.caption).foregroundStyle(.red)
+                        Text(errorMessage).foregroundStyle(.red)
+                    } else {
+                        Text("Auto-Lock locks rvault after this long without use. Copied passwords and codes are removed from the clipboard after the time you choose.")
                     }
                 }
 
@@ -99,10 +83,23 @@ struct SettingsView: View {
                     NavigationLink("Export Vault", value: VaultScreen.export)
                     NavigationLink("Change Master Password", value: VaultScreen.changePassword)
                 }
+
+                Section("About") {
+                    LabeledContent("Version", value: RvaultKit.version)
+                    LabeledContent("Licence", value: "AGPL-3.0")
+                    Link(destination: URL(string: "https://github.com/PDG-Global/rvault-core")!) {
+                        LabeledContent("Source Code") {
+                            Image(systemName: "arrow.up.right").font(.caption)
+                        }
+                    }
+                    .foregroundStyle(.primary)
+                }
             }
             .formStyle(.grouped)
             .navigationDestination(for: VaultScreen.self) { screen in
                 switch screen {
+                case .sync:
+                    syncPage
                 case .export:
                     ExportView(
                         vault: vault,
@@ -152,20 +149,100 @@ struct SettingsView: View {
         }
     }
 
+    // MARK: - Sync page
+
+    /// One line for the Settings row: off, or the server's host and the
+    /// last result from this session.
+    private var syncSummary: String {
+        let url = serverURL.trimmingCharacters(in: .whitespaces)
+        if url.isEmpty { return "Off" }
+        if isSyncing { return "Syncing…" }
+        if let lastSyncOK { return lastSyncOK ? "Synced" : "Didn't sync" }
+        return URLComponents(string: url)?.host ?? url
+    }
+
+    private var syncPage: some View {
+        Form {
+            Section {
+                TextField("Server", text: $serverURL, prompt: Text("https://sync.example.com"))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .onChange(of: serverURL) { _, new in
+                        session.touch()
+                        AppSettings.serverURL = new
+                    }
+            } header: {
+                Text("Sync Server")
+            } footer: {
+                Text("Your logins are encrypted on this device before they’re sent to the server.")
+            }
+
+            Section {
+                Button {
+                    syncNow()
+                } label: {
+                    HStack {
+                        Text(isSyncing ? "Syncing…" : "Sync Now")
+                        Spacer()
+                        if isSyncing { ProgressView() }
+                    }
+                }
+                .disabled(isSyncing || serverURL.trimmingCharacters(in: .whitespaces).isEmpty)
+            } footer: {
+                VStack(alignment: .leading, spacing: 4) {
+                    if let syncStatus {
+                        Text(syncStatus).foregroundStyle(lastSyncOK == false ? .red : .secondary)
+                    }
+                    if let syncDetail {
+                        DisclosureGroup("Details") {
+                            Text(syncDetail).font(.footnote.monospaced()).textSelection(.enabled)
+                        }
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle("Sync")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    // MARK: - Durations
+
+    static let autoLockChoices: [TimeInterval] = [60, 300, 900, 3600]
+    static let clipboardChoices: [TimeInterval] = [30, 60, 120]
+
+    /// The fixed choices plus the current value if it isn't one of them
+    /// (so an older setting still shows, and isn't silently changed).
+    static func options(_ choices: [TimeInterval], current: TimeInterval) -> [TimeInterval] {
+        choices.contains(current) ? choices : (choices + [current]).sorted()
+    }
+
+    static func duration(_ seconds: TimeInterval) -> String {
+        let s = Int(seconds)
+        if s % 3600 == 0 { return s == 3600 ? "1 Hour" : "\(s / 3600) Hours" }
+        if s % 60 == 0 { return s == 60 ? "1 Minute" : "\(s / 60) Minutes" }
+        return "\(s) Seconds"
+    }
+
     private func syncNow() {
         let url = serverURL.trimmingCharacters(in: .whitespaces)
         guard !url.isEmpty else { return }
         session.touch()
         isSyncing = true
         syncStatus = nil
+        syncDetail = nil
         Task {
             defer { isSyncing = false }
             do {
                 let report = try await vault.sync(serverURL: url)
-                syncStatus = "Synced — pushed \(report.pushed), pulled \(report.pulled)."
+                syncStatus = "Synced. Sent \(report.pushed), received \(report.pulled)."
+                lastSyncOK = true
             } catch {
                 if session.handleVaultChanged(error) { return }
-                syncStatus = "Sync failed (\(error))."
+                syncStatus = (error as? RvaultError)?.isRateLimited == true ? SyncCopy.rateLimited : SyncCopy.failed
+                syncDetail = (error as? RvaultError)?.details
+                lastSyncOK = false
             }
         }
     }

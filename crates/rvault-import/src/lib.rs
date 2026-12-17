@@ -166,6 +166,8 @@ fn walk_group(
             url,
             notes,
             totp,
+            conflict_of: None,
+            conflicted_at: None,
         });
     }
 

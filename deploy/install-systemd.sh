@@ -31,7 +31,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 UNIT_SRC="${SCRIPT_DIR}/systemd/${SERVICE_NAME}.service"
 CONFIG_EXAMPLE="${SCRIPT_DIR}/server.toml.example"
-BINARY_SRC="${REPO_ROOT}/target/release/rvault-server"
+BINARY_SRC="${REPO_ROOT}/rvault/target/release/rvault-server"
 
 # Check if running as root.
 if [ "${EUID}" -ne 0 ]; then

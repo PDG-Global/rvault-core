@@ -69,16 +69,19 @@ enum Cmd {
         #[arg(long, env = "RVAULT_SERVER")]
         server: Option<String>,
     },
-    /// Pair a new device into this vault's sync bucket via X3DH, using
-    /// two-way out-of-band codes (the sync server never relays either
-    /// code — only the already-encrypted vault key crosses it). See each
-    /// subcommand's help; the intended flow is:
+    /// Pair a new device into this vault's sync bucket via X3DH and a
+    /// four-word out-of-band comparison. The sync server never sees
+    /// code1, the words or the vault key; it only relays the signed,
+    /// encrypted pairing messages. See each subcommand's help; the
+    /// intended flow is:
     ///   device A: `pair invite`  -> prints code1
-    ///   device B: `pair join <code1>` -> prints code2 + B's SAS
-    ///   device A: `pair approve <code2>` -> prints A's SAS, confirm it
-    ///             matches B's, then authorizes B + deposits the vault key
-    ///   device B: `pair finish` -> confirm the SAS again, then decrypts
-    ///             and installs the vault key and bootstraps
+    ///   device B: `pair join <code1>` -> prints the four SAS words;
+    ///             confirm they match A's, then posts B's match
+    ///   device A: `pair approve` -> prints A's four SAS words; confirm
+    ///             they match B's, then authorizes B + deposits the
+    ///             encrypted vault key
+    ///   device B: `pair finish` -> decrypts and installs the vault key
+    ///             and bootstraps
     Pair {
         #[command(subcommand)]
         what: PairCmd,
@@ -127,19 +130,28 @@ enum PairCmd {
         server: Option<String>,
     },
     /// Device B (no vault at --vault yet, or a fresh path): consume code1
-    /// from device A, printing code2 (send it back to device A) and this
-    /// device's SAS. Prompts for the master password you intend to use for
-    /// this new vault (--password/RVAULT_PASSWORD, else interactive) — it
-    /// encrypts this device's pending pairing state at rest until `pair
-    /// finish`, and you'll enter it again there to actually create the
-    /// vault, so use the same one both times. Run `pair finish` afterward,
-    /// on this same device, to complete pairing.
-    Join { code1: String },
-    /// Device A: consume code2 from device B, print A's SAS, and — once
-    /// you've confirmed (out of band) that it matches the SAS device B
-    /// printed — authorize B and deposit the encrypted vault key.
+    /// from device A. Posts this device's join to the pairing mailbox
+    /// (R6 — no code2 to carry back), waits for A's reveal, prints the
+    /// four SAS words, and — once you've confirmed they match A's — posts
+    /// the match confirmation. Prompts for the master password you intend
+    /// to use for this new vault (--password/RVAULT_PASSWORD, else
+    /// interactive): it encrypts this device's pending pairing state at
+    /// rest until `pair finish`, and you'll enter it again there, so use
+    /// the same one both times. Run `pair finish` afterward, on this same
+    /// device, to complete pairing.
+    Join {
+        code1: String,
+        /// Skip the interactive SAS confirmation prompt (non-interactive
+        /// use only — you are asserting you already compared the words
+        /// yourself). `RVAULT_PAIR_ASSUME_SAS_OK=1` does the same.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Device A: wait for device B's join (no code2 to type — R6's
+    /// pairbox carries it), print A's four SAS words, and — once you've
+    /// confirmed they match B's — wait for B's match confirmation, then
+    /// authorize B and deposit the encrypted vault key.
     Approve {
-        code2: String,
         /// Skip the interactive SAS confirmation prompt (non-interactive
         /// use only — you are asserting you already compared the SAS
         /// yourself). `RVAULT_PAIR_ASSUME_SAS_OK=1` does the same.
@@ -479,13 +491,17 @@ fn run(cli: &Cli, path: &std::path::Path) -> rvault_core::Result<()> {
                 url: url.clone(),
                 notes: None,
                 totp,
+                conflict_of: None,
+                conflicted_at: None,
             })?;
             println!("{id}");
         }
         Cmd::Get { id, show } => {
             let vault = Vault::open(path, read_master_password(cli, false)?.as_bytes())?;
             let item = vault.get(id)?;
-            let rvault_core::ItemBody::Login(l) = &item.body;
+            let rvault_core::ItemBody::Login(l) = &item.body else {
+                unreachable!("get never yields a delete marker")
+            };
             println!("title:    {}", l.title);
             println!("username: {}", l.username);
             println!("url:      {}", l.url.clone().unwrap_or_default());
@@ -511,8 +527,15 @@ fn run(cli: &Cli, path: &std::path::Path) -> rvault_core::Result<()> {
         Cmd::List => {
             let vault = Vault::open(path, read_master_password(cli, false)?.as_bytes())?;
             for item in vault.list()? {
-                let rvault_core::ItemBody::Login(l) = &item.body;
-                println!("{}  {}  ({})", item.id, l.title, l.username);
+                let rvault_core::ItemBody::Login(l) = &item.body else {
+                    continue; // list filters markers, but be explicit
+                };
+                let conflict = if l.conflict_of.is_some() {
+                    "  [conflict]"
+                } else {
+                    ""
+                };
+                println!("{}  {}  ({}){}", item.id, l.title, l.username, conflict);
             }
         }
         Cmd::Generate { length } => println!("{}", generate_password(*length)),
@@ -720,14 +743,15 @@ fn run_pair(cli: &Cli, path: &std::path::Path, what: &PairCmd) -> rvault_core::R
             println!("{code1}");
             eprintln!(
                 "Send the code above to device B out-of-band (it embeds a one-time, \
-                 10-minute pairing token — treat it like a password, don't post it publicly)."
+                 10-minute pairing token — treat it like a password, don't post it publicly). \
+                 It carries NO vault access — only a commitment to this device's key bundle."
             );
             eprintln!(
-                "Once device B has run `pair join` and sent code2 back, run \
-                 `rvault pair approve <code2>` on this device."
+                "Once device B starts `pair join`, run `rvault pair approve` on this device \
+                 (no second code to type — the join arrives through the pairing mailbox)."
             );
         }
-        PairCmd::Join { code1 } => {
+        PairCmd::Join { code1, yes } => {
             // Device B has no vault yet, so its pending-join state can't be
             // sealed under a vault key (there isn't one). Instead, seal it
             // under B's intended master password — the SAME password `pair
@@ -736,22 +760,21 @@ fn run_pair(cli: &Cli, path: &std::path::Path, what: &PairCmd) -> rvault_core::R
             // invocations, and B enters this password exactly twice across
             // the ceremony (once here, once at `pair finish`).
             let master_password = read_master_password(cli, true)?;
-            let (join, sas, state) = Vault::pair_join(code1)?;
-            let code2 = join.encode()?;
+            // Posts the join and waits for A's reveal (device A must be
+            // running `pair approve` — or about to).
+            let (state, words) = Vault::pair_join(code1)?;
             let sealed = state.seal(master_password.as_bytes())?;
             let state_path = pending_pair_state_path(path, ".pair-join.json");
             write_pending_pair_state(&state_path, &sealed.to_bytes()?)?;
-            println!("{code2}");
-            println!("SAS: {sas}");
+            confirm_sas(&words, *yes)?;
+            Vault::pair_confirm_match(&state)?;
             eprintln!(
-                "Send the code above back to device A out-of-band. Compare the SAS shown here \
-                 with the SAS device A shows after `pair approve`, then run `rvault pair finish` \
-                 on this device (you'll need this same master password again)."
+                "Match confirmed. Once device A approves, run `rvault pair finish` on this \
+                 device (you'll need this same master password again)."
             );
         }
-        PairCmd::Approve { code2, yes } => {
+        PairCmd::Approve { yes } => {
             let vault = Vault::open(path, read_master_password(cli, false)?.as_bytes())?;
-            let join = PairingJoin::decode(code2)?;
             let state_path = pending_pair_state_path(path, ".pair-invite.json");
             // Deleted on every exit from here on — success, a corrupt/
             // undecryptable file, or a rejected SAS confirmation all count
@@ -759,10 +782,29 @@ fn run_pair(cli: &Cli, path: &std::path::Path, what: &PairCmd) -> rvault_core::R
             let _cleanup = DeleteOnDrop(&state_path);
             let sealed =
                 SealedPairingInviteState::from_bytes(&read_pending_pair_state(&state_path)?)?;
-            let state = vault.unseal_pairing_invite_state(&sealed)?;
-            let sas = vault.pair_sas_for_join(&state, &join)?;
-            confirm_sas(&sas, *yes)?;
-            vault.pair_approve(&state, &join)?;
+            let mut state = vault.unseal_pairing_invite_state(&sealed)?;
+            // Wait for B's join (posted when B runs `pair join`).
+            eprintln!("Waiting for device B's join (up to the ceremony's 10-minute TTL)...");
+            let (join, words) = loop {
+                if let Some(found) = vault.pair_poll_join(&mut state)? {
+                    break found;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            };
+            confirm_sas(&words, *yes)?;
+            // Wait for B's match confirmation (B taps Match after
+            // comparing the words), then authorize + deposit.
+            loop {
+                match vault.pair_approve(&mut state, &join) {
+                    Err(rvault_core::Error::PairingWaiting) => {
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                    }
+                    done => {
+                        done?;
+                        break;
+                    }
+                }
+            }
             println!(
                 "Device authorized and vault key deposited. Once device B runs `pair finish`, \
                  it will have full sync access to this vault."
@@ -774,7 +816,7 @@ fn run_pair(cli: &Cli, path: &std::path::Path, what: &PairCmd) -> rvault_core::R
             let master_password = read_master_password(cli, true)?;
             let sealed =
                 SealedPairingJoinState::from_bytes(&read_pending_pair_state(&state_path)?)?;
-            let state = sealed.unseal(master_password.as_bytes())?;
+            let mut state = sealed.unseal(master_password.as_bytes())?;
             let sas = state.sas();
             confirm_sas(&sas, *yes)?;
             // Vault creation/install (correct vault key + founder pin)
@@ -786,7 +828,7 @@ fn run_pair(cli: &Cli, path: &std::path::Path, what: &PairCmd) -> rvault_core::R
             // just created is kept as-is (never deleted/undone), and a
             // plain `rvault sync` will fetch whatever this attempt missed.
             let (_vault, bootstrap_sync) =
-                Vault::pair_finish(path, master_password.as_bytes(), state)?;
+                Vault::pair_finish(path, master_password.as_bytes(), &mut state)?;
             restrict_file_perms(path);
             match bootstrap_sync {
                 Ok(pulled) => println!("Paired. Pulled {pulled} records."),

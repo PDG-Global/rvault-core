@@ -1,0 +1,36 @@
+<!-- title: Self-host the rvault server -->
+<section class="phead"><div class="wrap"><span class="label">self-host</span><h1>Your server. One binary,<br>one config file.</h1><p class="lead">The rvault server is a blind relay. It keeps encrypted records in an SQLite file and passes them between your devices. It never needs, and never gets, a key.</p></div></section>
+
+<section class="sec"><div class="wrap two">
+  <div><span class="label">1 · build</span><h2>Build it from source.</h2><p class="intro">You need Rust 1.89 or newer. The repository also has a Dockerfile and a systemd installer if you'd rather run it that way.</p></div>
+  <div class="code"><div class="cap"><span>terminal</span></div><pre><span class="p">$</span> git clone https://github.com/PDG-Global/rvault-core
+<span class="p">$</span> cd rvault-core
+<span class="p">$</span> cargo build --release -p rvault-server</pre></div>
+</div></section>
+
+<section class="sec alt"><div class="wrap two">
+  <div><span class="label">2 · configure</span><h2>One config file.</h2><p class="intro">Every field is optional. Set where it listens, where the database lives, and how it does TLS. Flags like <code>--bind</code> and <code>--db-path</code> override the file.</p></div>
+  <div class="code"><div class="cap"><span>server.toml</span></div><pre>bind = <span class="o">"127.0.0.1:8787"</span>
+db_path = <span class="o">"/var/lib/rvault-server/rvault-server.db"</span>
+
+<span class="p">[tls]</span>
+mode = <span class="o">"plain"</span>  <span class="c"># or "static" or "acme"</span></pre></div>
+</div></section>
+
+<section class="sec"><div class="wrap">
+  <span class="label">3 · tls</span><h2>Pick how the connection is secured.</h2>
+  <ul class="cards">
+    <li><span class="n">plain</span><h3>Behind your reverse proxy</h3><p>Your proxy terminates TLS and the server listens on loopback. It warns loudly if you serve plain HTTP on a public address.</p></li>
+    <li><span class="n">acme</span><h3>Let's Encrypt, built in</h3><p>Give it a domain and port 443 and it gets and renews its own certificate.</p></li>
+    <li><span class="n">static</span><h3>Your own certificate</h3><p>Point it at a PEM certificate and key you already manage.</p></li>
+  </ul>
+  <div class="note lt" style="margin-top:36px"><span style="color:var(--warn);font-weight:700">!</span><span>Even in plain mode the server never sees vault contents. But each vault's bucket address works like a password, so on an open network always use TLS.</span></div>
+</div></section>
+
+<section class="sec alt"><div class="wrap two">
+  <div><span class="label">4 · connect</span><h2>Point your devices at it.</h2><p class="intro">Sync once with the server's address and rvault remembers it. In the apps, set it in Settings.</p></div>
+  <div class="code"><div class="cap"><span>terminal</span></div><pre><span class="p">$</span> rvault-server --config server.toml
+
+<span class="p">$</span> rvault sync --server https://vault.example.net
+<span class="o">Pushed 12, pulled 0 records</span></pre></div>
+</div></section>
